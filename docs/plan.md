@@ -30,6 +30,26 @@ A vs D isolates the extra tiers; B vs D isolates the AI share; C vs D isolates A
 3. The arm that wins step 2 is the starting model. A 400-game result moves about 3 points from seed alone; treat
    gaps under ~5 points as a tie.
 
+## Result (8 December 2026)
+
+Full tables: [results/README.md](../results/README.md). One standard error on a 400-game score is about 2.5 points.
+
+- **Arm C wins; it is the starting model.** As raw clones C beat B 0.586 and D 0.564 and tied A 0.505, and scored
+  0.723 against Crazy (the others 0.642-0.669). After the PPO round C+ppo beat every other arm (0.560-0.600) and
+  scored 0.752 against Crazy (the others 0.634-0.671). It is the only arm on top at both stages.
+- **Better move prediction did not make a better player.** Arm A (every human game, rating input set to 2000 at
+  play) predicts held-out elite moves best (0.441 top-1, against 0.428-0.432) but ties C head to head and is
+  behind C against Crazy at both stages.
+- **The order of A, B and D changes between the two stages**, so their gaps are mostly noise: B is the weakest raw
+  clone (0.414-0.489 against the others, 0.642 against Crazy) and second after PPO.
+- **The 4-update PPO round did not make any clone stronger.** Against its own clone the PPO model scored 0.446 (A),
+  0.494 (B), 0.506 (C) and 0.424 (D). So the after-PPO matches are a second sample of the raw ranking, not a
+  measure of what PPO makes of each arm.
+- **Openings against Crazy:** every clone earns less at turn 8 (8.8-9.5 stars against Crazy's 11.0) and has fewer
+  units at turn 10 (5.5-7.3 against 7.7), but more city levels (8.1-9.4 against 7.4); the clones still win 63-75%.
+- Arm C's AI stage alone predicts the built-in AI's moves well (0.731) and human moves badly (0.187, policy loss
+  18.3: confident in moves humans do not make); the human fine-tune recovers within a few thousand steps.
+
 ## Pipeline status
 
 | Step | State |
@@ -39,9 +59,9 @@ A vs D isolates the extra tiers; B vs D isolates the AI share; C vs D isolates A
 | Decision exporter (`polybot/export_human.py`, `replay_decisions` in the bindings patch) | done: es_train 1.53M positions (3,603 games), rest_train 1.46M (4,105), es_val 325K (750); 6 of 3.3M human commands were not in the offered list |
 | Built-in AI games (`polybot/gen_ai.py`, hard/crazy both seats) | done: 3M positions |
 | Encoding (`polybot/encoding.py`): 243 tile planes, 107 globals, computed on the GPU from raw views | done |
-| Imitation runs A-D | see results/ |
-| Arena (`polybot/arena.py`): round-robin and vs built-in AI | see results/ |
-| PPO round (`polybot/ppo.py`: self-play + pool, KL anchor to the clone, both seats) | see results/ |
+| Imitation runs A-D | done (results/README.md) |
+| Arena (`polybot/arena.py`): round-robin and vs built-in AI, plus opening numbers per side (income at turn 8, tiles explored at turn 6, cities, city levels and units by type at turn 10) read from the same games | done: raw clones, after PPO, and each PPO model against its clone |
+| PPO round (`polybot/ppo.py`: self-play + pool, KL anchor to the clone, both seats). Batch norm stays in eval mode during the update: in train mode the policy being updated was not the one that played (39% of samples clipped before the first step) | done: 4 updates per arm; a 20-update run from arm C is in runs/C_ppo_long |
 
 ### Changes from the original settings, and why
 
@@ -53,8 +73,12 @@ A vs D isolates the extra tiers; B vs D isolates the AI share; C vs D isolates A
   human games kept its least-trained checkpoint: after 2,000 steps the AI-trained model's loss on human moves was
   10.5 (it is very sure of moves humans do not make), so the AI stage would have been cut to nothing. Arm B's AI share: 14 AI
   shards (about 280K positions, 15% of its data).
-- **The PPO round is much shorter** than 300 updates x 65,536 decisions (that is about 20M decisions an arm); every
-  arm gets the same smaller budget, recorded in results/.
+- **The PPO round is much shorter** than 300 updates x 65,536 decisions (that is about 20M decisions an arm): 4 updates
+  of 128 games each (half self-play, half against the clone and snapshots taken every 2 updates), the same for every
+  arm. That is enough to check that PPO runs and moves each clone a little, not to rank the arms on what PPO makes of
+  them; treat the after-PPO matches as a second sample of the raw ranking unless the gains differ clearly.
+- **Matches run after all imitation runs.** A match played alongside arm A's training ran the 16 GB machine out of
+  memory and stalled both, so the queue plays them one after another.
 - **All training ran locally.** The Colab browser link stopped answering during the first Colab job (a simulator
   build), and reconnecting needs a click in the browser.
 

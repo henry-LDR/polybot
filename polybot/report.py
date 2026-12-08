@@ -39,7 +39,9 @@ def ppo_summary(path: str) -> dict | None:
 
 
 def table(results: dict, names: list[str], label: str) -> list[str]:
-    out = [f"### {label}", "", "| | " + " | ".join(names) + " | vs Crazy | vs Hard |", "|---" * (len(names) + 3) + "|"]
+    ais = [d for d in ("crazy", "hard") if any(f"{a} vs {d}" in results for a in names)]
+    out = [f"### {label}", "", "| | " + " | ".join(names + [f"vs {d.capitalize()}" for d in ais]) + " |",
+           "|---" * (len(names) + len(ais) + 1) + "|"]
     for a in names:
         cells = []
         for b in names:
@@ -52,7 +54,7 @@ def table(results: dict, names: list[str], label: str) -> list[str]:
             else:
                 r = results.get(f"{b} vs {a}")
                 cells.append(f"{1 - r['score']:.3f}" if r else "")
-        for d in ("crazy", "hard"):
+        for d in ais:
             r = results.get(f"{a} vs {d}")
             cells.append(f"{r['score']:.3f} ({r['wins']}-{r['losses']}-{r['draws']})" if r else "")
         out.append(f"| **{a}** | " + " | ".join(cells) + " |")
@@ -86,6 +88,42 @@ def opening_table(results: dict, names: list[str]) -> list[str]:
                                                  ("income8", "explored6", "cities10", "city_levels10",
                                                   "units10_total")) + f" | {top} |")
     return out + [""]
+
+
+def long_run(args, summary: dict) -> list[str]:
+    """The longer PPO run from the bake-off's winner, if one was made (runs/*_ppo_long, results/long_ppo.json)."""
+    out: list[str] = []
+    for arm in ARMS:
+        p = ppo_summary(os.path.join(args.runs, f"{arm}_ppo_long", "metrics.jsonl"))
+        if not p:
+            continue
+        summary["ppo_long"] = {arm: p}
+        out += [f"## Longer PPO run from arm {arm}", "",
+                f"{p['updates']} updates, {p['positions']:,} learner positions, {p['secs'] / 3600:.1f} hours; "
+                f"against the pool {p['vs_pool']} (wins-losses of games).", ""]
+        path = os.path.join(args.results, "long_ppo.json")
+        if os.path.exists(path):
+            res = json.load(open(path))
+            summary["arena"]["long_ppo.json"] = res
+            out += ["| Pairing | score of the first | W-L-D |", "|---|---|---|"]
+            for key, r in res.items():
+                out.append(f"| {key} | {r['score']:.3f} | {r['wins']}-{r['losses']}-{r['draws']} |")
+            out.append("")
+            names = sorted({k.split(" vs ")[0] for k in res})
+            out += opening_table(res, names)
+    return out
+
+
+def strip_paths(x):
+    """Checkpoint paths in run records become relative to the work folder (runs/...), so no local path is published."""
+    if isinstance(x, dict):
+        return {k: strip_paths(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [strip_paths(v) for v in x]
+    if isinstance(x, str) and ("/" in x or "\\" in x) and ":" in x[:3]:
+        parts = x.replace("\\", "/").split("/")
+        return "/".join(parts[parts.index("runs"):]) if "runs" in parts else parts[-1]
+    return x
 
 
 def main(argv=None):
@@ -144,7 +182,9 @@ def main(argv=None):
             if r:
                 lines.append(f"| {arm} | {1 - r['score']:.3f} | {r['losses']}-{r['wins']}-{r['draws']} |")
         lines.append("")
+    lines += long_run(args, summary)
     os.makedirs(args.results, exist_ok=True)
+    summary = strip_paths(summary)
     json.dump(summary, open(os.path.join(args.results, "summary.json"), "w", encoding="utf-8"), indent=1)
     open(os.path.join(args.results, "README.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
