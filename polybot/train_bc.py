@@ -20,11 +20,21 @@ from polybot import shards
 from polybot.model import ModelConfig, PolicyValueNet, losses
 
 
-def evaluate(model, pattern, args, device) -> dict:
+def amp_dtype(device, precision: str):
+    """Mixed-precision type, or None for full fp32. bf16 only where the GPU does it natively (compute capability 8.0+:
+    A100, L4); on a T4 (7.5) bf16 measured 9x slower than fp16, so fp16 with loss scaling is used there."""
+    if device.type != "cuda" or precision == "fp32":
+        return None
+    if precision == "auto":
+        precision = "bf16" if torch.cuda.get_device_capability(device) >= (8, 0) else "fp16"
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}[precision]
+
+
+def evaluate(model, pattern, args, device, dtype) -> dict:
     model.eval()
     tot = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0}
     n = 0
-    with torch.no_grad(), torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
+    with torch.no_grad(), torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
         for b in shards.iterate(pattern, args.batch, args.rating_conditioned, shuffle=False):
             b = b.to(device)
             logits, value = model(b.tiles, b.globals_, b.moves, b.move_pos)
@@ -57,10 +67,14 @@ def main(argv=None):
     ap.add_argument("--patience", type=int, default=3, help="validations without improvement before stopping")
     ap.add_argument("--max-steps", type=int, default=0, help="0 = no limit")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = amp_dtype(device, args.precision)
+    scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16)
+    print(json.dumps({"device": str(device), "precision": str(dtype or "fp32")}), flush=True)
     os.makedirs(args.out, exist_ok=True)
     tile_c, glob_d = shards.shard_shapes(args.train)
     cfg = ModelConfig(tile_channels=tile_c, global_dim=glob_d + (1 if args.rating_conditioned else 0),
@@ -72,12 +86,14 @@ def main(argv=None):
     if args.resume and os.path.exists(last_path):
         ck = torch.load(last_path, map_location=device)
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); state = ck["state"]
+        if "scaler" in ck:
+            scaler.load_state_dict(ck["scaler"])
     elif args.init:
         model.load_state_dict(torch.load(args.init, map_location=device)["model"])
     log = open(os.path.join(args.out, "metrics.jsonl"), "a")
 
     def save(path):
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "state": state,
+        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(), "state": state,
                     "config": dataclasses.asdict(cfg), "args": vars(args)}, path + ".tmp")
         os.replace(path + ".tmp", path)
 
@@ -86,20 +102,22 @@ def main(argv=None):
     while state["epoch"] < args.max_epochs and not done:
         for b in shards.iterate(args.train, args.batch, args.rating_conditioned, seed=args.seed + state["epoch"]):
             b = b.to(device)
-            with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
+            with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
                 logits, value = model(b.tiles, b.globals_, b.moves, b.move_pos)
             p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, b.tiles.shape[0])
             loss = p + args.value_coef * v
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             state["step"] += 1
             for k, x in (("policy_nll", p), ("value_bce", v), ("acc", a)):
                 run[k] += x.item()
             run["n"] += 1
             if state["step"] % args.eval_every == 0 or state["step"] == args.max_steps:
-                m = evaluate(model, args.val, args, device)
+                m = evaluate(model, args.val, args, device, dtype)
                 rec = {"step": state["step"], "epoch": state["epoch"], "secs": round(time.time() - t0, 1)}
                 rec |= {f"train_{k}": run[k] / max(run["n"], 1) for k in ("policy_nll", "value_bce", "acc")} | m
                 run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
