@@ -6,6 +6,10 @@
 Each pairing plays every seed twice with the seats swapped (seed range 900000+, never used in training), Might on
 14 x 14 maps, tribes and map type drawn from the seed. Models play their top move unless --temperature is set. A game
 still going at --max-turns is scored a draw (counted apart), as is one cut off by the engine's action limit.
+
+Each pairing also reports opening numbers per side, read from the positions the games pass through (no extra
+games): income at turn 8 (stars gained at the start of the turn), tiles explored at turn 6, and at turn 10 the
+cities, sum of city levels, score and the units on the board by type.
 """
 from __future__ import annotations
 
@@ -25,6 +29,17 @@ from polybot.agent import Agent
 MIGHT, PLAYING, ENDED = 4, 1, 2
 TRIBES = list(range(2, 18))
 MAPS = [1, 2, 3, 4, 5, 6]
+CITY = 1  # improvement id of a city
+UNIT_NAMES = {1: "scout", 2: "warrior", 3: "rider", 4: "knight", 5: "defender", 8: "catapult", 9: "archer",
+              10: "mindbender", 11: "swordsman", 12: "giant", 13: "bunny", 15: "polytaur", 17: "dragonegg",
+              18: "babydragon", 19: "firedragon", 20: "amphibian", 21: "tridention", 22: "mooni", 23: "battlesled",
+              24: "icefortress", 25: "icearcher", 26: "crab", 27: "gaami", 28: "hexapod", 29: "doomux", 30: "phychi",
+              31: "kiton", 32: "exida", 33: "centipede", 34: "segment", 35: "raychi", 36: "shaman", 37: "dagger",
+              38: "cloak", 39: "cloak_boat", 40: "pirate", 41: "bombership", 42: "scoutship", 43: "transportship",
+              44: "rammership", 45: "juggernaut", 46: "mermaidwarrior", 47: "mermaidarcher", 48: "mermaidswordsman",
+              49: "mermaiddefender", 50: "mermaidcloak", 51: "mermaiddagger", 52: "jelly", 53: "shark", 54: "siren",
+              55: "aquapult", 56: "boomchi", 57: "island", 58: "ciru", 59: "mantis", 60: "bugegg", 61: "moth",
+              62: "larva"}
 
 
 def setup(seed: int, maps=MAPS) -> tuple[list[int], int]:
@@ -50,12 +65,16 @@ def run_games(games: list[dict], side: int = 14, workers: int = 16, max_turns: i
                 b.set_ai([i], seat, c)
     stopped = np.zeros(n, bool)  # reached the turn limit
     last_turn = np.zeros(n, np.int64)
+    seen_turn = np.full((n, 3), -1, np.int64)  # [game, seat]: turn and stars at that seat's latest decision
+    seen_stars = np.zeros((n, 3), np.int64)
+    stats: list[dict] = [{1: {}, 2: {}} for _ in range(n)]
     while True:
         status = b.status()
         views = b.views()
         scalars = views[1]
         live = np.flatnonzero((status == PLAYING) & ~stopped)
         last_turn[live] = scalars[live, 1]
+        opening_stats(views, live, seen_turn, seen_stars, stats)
         over = live[scalars[live, 1] >= max_turns]
         stopped[over] = True
         live = live[scalars[live, 1] < max_turns]
@@ -87,7 +106,51 @@ def run_games(games: list[dict], side: int = 14, workers: int = 16, max_turns: i
             how, w = "ended", int(winner[i])
         else:
             how, w = ef.STATUS[int(status[i])], 0
-        out.append({"seed": games[i]["seed"], "winner": w, "turns": int(last_turn[i]), "how": how})
+        out.append({"seed": games[i]["seed"], "winner": w, "turns": int(last_turn[i]), "how": how, "stats": stats[i]})
+    return out
+
+
+def opening_stats(views, live: np.ndarray, seen_turn: np.ndarray, seen_stars: np.ndarray, stats: list[dict]) -> None:
+    """At each seat's first decision of turns 6, 8 and 10, note the numbers in the module docstring."""
+    tiles, scalars, players = views[0], views[1], views[2]
+    seat, turn, stars = scalars[live, 0].astype(np.int64), scalars[live, 1].astype(np.int64), scalars[live, 2]
+    prev = seen_turn[live, seat]
+    first = turn != prev
+    for k in np.flatnonzero(first & np.isin(turn, (6, 8, 10))):
+        s, me, t = int(live[k]), int(seat[k]), int(turn[k])
+        st = stats[s][me]
+        if t == 6:
+            st["explored6"] = int((tiles[s, 0] > 0).sum())
+        elif t == 8 and prev[k] == 7:
+            st["income8"] = int(stars[k] - seen_stars[s, me])
+        elif t == 10:
+            mine = tiles[s, 14] == me
+            kinds, counts = np.unique(tiles[s, 13][mine & (tiles[s, 13] > 0)], return_counts=True)
+            st["units10"] = {UNIT_NAMES.get(int(u), str(int(u))): int(c) for u, c in zip(kinds, counts)}
+            city = (tiles[s, 4] == CITY) & (tiles[s, 6] == me)
+            st["cities10"] = int(city.sum())
+            st["city_levels10"] = int(tiles[s, 5][city].clip(min=0).sum())
+            st["score10"] = int(players[s, 0, 3])
+    seen_turn[live, seat] = turn
+    seen_stars[live, seat] = stars
+
+
+def summarize_stats(per_game: list[dict]) -> dict:
+    """Means over the games that reached each turn; unit counts are per game that reached turn 10."""
+    out: dict = {}
+    for key in ("income8", "explored6", "cities10", "city_levels10", "score10"):
+        vals = [g[key] for g in per_game if key in g]
+        if vals:
+            out[key] = round(float(np.mean(vals)), 2)
+    with_units = [g["units10"] for g in per_game if "units10" in g]
+    if with_units:
+        total: dict[str, int] = {}
+        for u in with_units:
+            for name, c in u.items():
+                total[name] = total.get(name, 0) + c
+        out["units10"] = {name: round(c / len(with_units), 2) for name, c in sorted(total.items(), key=lambda x: -x[1])}
+        out["units10_total"] = round(sum(total.values()) / len(with_units), 2)
+    out["games_reaching_turn10"] = len(with_units)
     return out
 
 
@@ -98,10 +161,13 @@ def match(a, b, seeds: list[int], **kw) -> dict:
     w = l = d = 0
     hows: dict[str, int] = {}
     turns = []
+    side_stats: dict[str, list] = {"a": [], "b": []}
     for g, r in zip(games, res):
         hows[r["how"]] = hows.get(r["how"], 0) + 1
         turns.append(r["turns"])
         a_seat = 1 if g["seats"][0] is a else 2
+        side_stats["a"].append(r["stats"][a_seat])
+        side_stats["b"].append(r["stats"][3 - a_seat])
         if r["winner"] == 0:
             d += 1
         elif r["winner"] == a_seat:
@@ -112,7 +178,8 @@ def match(a, b, seeds: list[int], **kw) -> dict:
     score = (w + 0.5 * d) / n
     se = math.sqrt(max(score * (1 - score), 1e-9) / n)
     return {"games": n, "wins": w, "losses": l, "draws": d, "score": round(score, 4), "se": round(se, 4),
-            "how": hows, "mean_turns": round(float(np.mean(turns)), 1)}
+            "how": hows, "mean_turns": round(float(np.mean(turns)), 1),
+            "opening": {"a": summarize_stats(side_stats["a"]), "b": summarize_stats(side_stats["b"])}}
 
 
 def name_of(x) -> str:

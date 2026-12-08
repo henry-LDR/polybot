@@ -57,7 +57,35 @@ def table(results: dict, names: list[str], label: str) -> list[str]:
             cells.append(f"{r['score']:.3f} ({r['wins']}-{r['losses']}-{r['draws']})" if r else "")
         out.append(f"| **{a}** | " + " | ".join(cells) + " |")
     out += ["", "Scores are from the row's side (win 1, draw 0.5); 400 games per pairing unless noted.", ""]
+    out += opening_table(results, names)
     return out
+
+
+def opening_table(results: dict, names: list[str]) -> list[str]:
+    """Opening numbers from the games against the built-in AI (polybot/arena.py's docstring says what they are)."""
+    rows = []
+    for d in ("crazy", "hard"):
+        for a in names:
+            r = results.get(f"{a} vs {d}")
+            if r and "opening" in r:
+                rows.append((f"{a} (vs {d})", r["opening"]["a"]))
+        ai = [results[f"{a} vs {d}"]["opening"]["b"] for a in names
+              if f"{a} vs {d}" in results and "opening" in results[f"{a} vs {d}"]]
+        if ai:
+            keys = [k for k in ("income8", "explored6", "cities10", "city_levels10", "units10_total") if k in ai[0]]
+            rows.append((f"built-in {d} (mean over its games)",
+                         {k: round(sum(x[k] for x in ai if k in x) / len(ai), 2) for k in keys}))
+    if not rows:
+        return []
+    out = ["Openings in the games against the built-in AI (means per game that reached the turn):", "",
+           "| Side | income, turn 8 | tiles explored, turn 6 | cities, turn 10 | city levels, turn 10 | "
+           "units, turn 10 | most common units, turn 10 |", "|---|---|---|---|---|---|---|"]
+    for label, o in rows:
+        top = ", ".join(f"{k} {v:.1f}" for k, v in list(o.get("units10", {}).items())[:3])
+        out.append(f"| {label} | " + " | ".join(str(o.get(k, "")) for k in
+                                                 ("income8", "explored6", "cities10", "city_levels10",
+                                                  "units10_total")) + f" | {top} |")
+    return out + [""]
 
 
 def main(argv=None):
