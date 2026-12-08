@@ -1,0 +1,295 @@
+diff --git a/python/src/batch.rs b/python/src/batch.rs
+index 361eff0..bf8fe5a 100644
+--- a/python/src/batch.rs
++++ b/python/src/batch.rs
+@@ -117,6 +117,8 @@ struct Slot {
+     /// The legal rows, sorted, and the command each stands for (`None`: Resign).
+     rows: Vec<Row>,
+     commands: Vec<Option<Command>>,
++    /// Commands the built-in AI has played this turn (`step_ai`), as `Engine::step_ai_cmd` counts them.
++    ai_turn: u32,
+ }
+ 
+ #[derive(Clone)]
+@@ -252,6 +254,27 @@ fn row(e: &Engine, me: u8, c: &Command) -> Row {
+     }
+ }
+ 
++/// The rows offered to the player to move: its legal commands on explored tiles, plus Resign in a two-seat game,
++/// sorted and without repeats, each with the command it stands for (`None`: Resign). A row belongs to its source tile
++/// (the unit's), else its target tile; rows on a tile the mover has not explored are left out, so the list does not
++/// reveal what is under the fog (the game would accept them).
++fn offered(e: &Engine) -> Vec<(Row, Option<Command>)> {
++    let me = e.current_player();
++    let explored = |r: &Row| {
++        let anchor = if r[1] >= 0 { r[1] } else { r[2] };
++        anchor < 0 || e.is_explored(me, anchor as usize)
++    };
++    let mut offered: Vec<(Row, Option<Command>)> =
++        e.legal_commands().into_iter().map(|c| (row(e, me, &c), Some(c))).filter(|(r, _)| explored(r)).collect();
++    let seats = e.s.players.iter().filter(|p| p.id != NATURE).count();
++    if seats == 2 && !offered.is_empty() {
++        offered.push(([RESIGN, -1, -1, -1, -1, -1], None));
++    }
++    offered.sort_by_key(|(r, _)| sort_key(r));
++    offered.dedup_by_key(|(r, _)| sort_key(r));
++    offered
++}
++
+ /// The order of rows within a slot: by the first five fields.
+ fn sort_key(r: &Row) -> [i32; 5] {
+     [r[0], r[1], r[2], r[3], r[4]]
+@@ -274,6 +297,7 @@ impl Slot {
+     fn reset(&mut self, setup: &Setup) {
+         self.clear();
+         self.decisions = 0;
++        self.ai_turn = 0;
+         self.reason.clear();
+         self.action_limit = setup.action_limit as u32;
+         match std::panic::catch_unwind(|| new_game(setup)) {
+@@ -309,21 +333,7 @@ impl Slot {
+             self.reason = "the action limit was reached".into();
+             return;
+         }
+-        let me = e.current_player();
+-        // A row belongs to its source tile (the unit's), else its target tile; rows on a tile the mover has not
+-        // explored are left out, so the list does not reveal what is under the fog (the game would accept them).
+-        let explored = |r: &Row| {
+-            let anchor = if r[1] >= 0 { r[1] } else { r[2] };
+-            anchor < 0 || e.is_explored(me, anchor as usize)
+-        };
+-        let mut offered: Vec<(Row, Option<Command>)> =
+-            e.legal_commands().into_iter().map(|c| (row(e, me, &c), Some(c))).filter(|(r, _)| explored(r)).collect();
+-        let seats = e.s.players.iter().filter(|p| p.id != NATURE).count();
+-        if seats == 2 && !offered.is_empty() {
+-            offered.push(([RESIGN, -1, -1, -1, -1, -1], None));
+-        }
+-        offered.sort_by_key(|(r, _)| sort_key(r));
+-        offered.dedup_by_key(|(r, _)| sort_key(r));
++        let offered = offered(e);
+         if offered.is_empty() {
+             self.refuse("no legal move");
+             return;
+@@ -331,6 +341,38 @@ impl Slot {
+         (self.rows, self.commands) = offered.into_iter().unzip();
+     }
+ 
++    /// The built-in AI plays one command for the player to move, as `Engine::step_ai_cmd` would; returns the row it
++    /// played, or -1 when it is none of the offered rows (Stay, an end of turn forced by the per-turn limit, or a slot
++    /// that is not playing).
++    fn step_ai(&mut self) -> i32 {
++        if self.status != PLAYING {
++            return -1;
++        }
++        let e = self.game.as_mut().expect("a playing slot has a game");
++        let me = e.current_player();
++        let mut cmd = e.ai_get_move();
++        self.ai_turn += 1;
++        if self.ai_turn > 400 {
++            cmd = Command::EndTurn;
++        }
++        if !matches!(cmd, Command::EndTurn | Command::Stay { .. }) && !e.is_legal(&cmd) {
++            cmd = Command::EndTurn;
++        }
++        let key = sort_key(&row(e, me, &cmd));
++        let pick = self.rows.iter().position(|r| sort_key(r) == key).map_or(-1, |p| p as i32);
++        let before = e.s.current_turn;
++        self.decisions += 1;
++        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.apply_unchecked(cmd))).is_err() {
++            self.fail("the engine panicked applying an AI move");
++            return pick;
++        }
++        if matches!(cmd, Command::EndTurn) || e.s.current_turn != before || e.current_player() != me {
++            self.ai_turn = 0;
++        }
++        self.refresh();
++        pick
++    }
++
+     /// Play row `pick`; 0 skipped, 1 taken, 2 rejected.
+     fn step(&mut self, pick: i64) -> u8 {
+         if pick == i64::from(SKIP) {
+@@ -743,6 +785,47 @@ impl Batch {
+         ))
+     }
+ 
++    /// Hand seat `seat` (player id, 1 first) of each named slot to the built-in AI at `difficulty` (easy, normal, hard,
++    /// crazy); `step_ai` then plays its moves. Lasts until the slot is reset.
++    fn set_ai(&mut self, slots: Vec<i64>, seat: u8, difficulty: &str) -> PyResult<()> {
++        let d = difficulty.parse::<BotDifficulty>().map_err(|e| refuse(e.to_string()))?;
++        let handicap = engine::ai::decide::handicap_from_difficulty(d);
++        let mut guard = self.lock()?;
++        for s in slots {
++            let slot = usize::try_from(s).ok().and_then(|s| guard.get_mut(s)).ok_or_else(|| refuse("slot out of range"))?;
++            if let Some(p) = slot.game.as_mut().and_then(|e| e.s.players.iter_mut().find(|p| p.id == seat)) {
++                p.handicap = handicap;
++                p.auto_play = true;
++            }
++        }
++        Ok(())
++    }
++
++    /// The built-in AI plays one command in each named slot; per slot (all slots) the row it played, -1 where it
++    /// played none of the offered rows or the slot was not named or not playing.
++    fn step_ai<'py>(&mut self, py: Python<'py>, slots: Vec<i64>) -> PyResult<Bound<'py, PyArray1<i32>>> {
++        let mut guard = self.lock()?;
++        let n = guard.len();
++        let mut work = Vec::with_capacity(slots.len());
++        for s in slots {
++            work.push((usize::try_from(s).ok().filter(|&s| s < n).ok_or_else(|| refuse("slot out of range"))?, ()));
++        }
++        let mut out = vec![-1i32; n];
++        let workers = self.workers;
++        let slots = &mut *guard;
++        for (i, r) in py.allow_threads(|| par_each(slots, &work, workers, |slot, _| slot.step_ai())) {
++            out[i] = r;
++        }
++        Ok(PyArray1::from_vec(py, out))
++    }
++
++    /// The player to move in each slot (0 where it is not playing).
++    fn to_move<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u8>>> {
++        let slots = self.lock()?;
++        let movers = slots.iter().map(|s| s.game.as_ref().filter(|_| s.status == PLAYING).map_or(0, |e| e.current_player()));
++        Ok(PyArray1::from_vec(py, movers.collect()))
++    }
++
+     /// The attack preview of every row of `moves`, in `PREVIEW_FIELDS` layout.
+     fn previews<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray2<i16>>> {
+         let slots = self.lock()?;
+@@ -830,11 +913,135 @@ impl Batch {
+     }
+ }
+ 
++/// What `replay_decisions` collects from one game.
++#[derive(Default)]
++struct Decisions {
++    tiles: Vec<i16>,
++    scalars: Vec<i32>,
++    players: Vec<i64>,
++    tech: Vec<i16>,
++    offsets: Vec<i64>,
++    rows: Vec<i32>,
++    target: Vec<i32>,
++    mover: Vec<u8>,
++    winners: Vec<u8>,
++    /// Commands by a human seat that are not among the offered rows (Stay, diplomacy, a command on an unexplored
++    /// tile, a recorded command the engine finds illegal), applied but not collected.
++    not_offered: u32,
++    /// Commands the engine has no equivalent for, skipped.
++    skipped: u32,
++    resigned: Vec<u8>,
++}
++
++fn collect_decisions(path: &str, side: usize, tech_width: usize) -> Result<Decisions, String> {
++    let save = engine::engine::replay::SaveFile::open(path)?;
++    let mut d = Decisions { winners: Engine::from_state(save.current).game_winners(), ..Default::default() };
++    let mut e = Engine::from_state(save.initial);
++    if e.s.map.tiles.len() != side * side {
++        return Err(format!("the map has {} tiles, not {}", e.s.map.tiles.len(), side * side));
++    }
++    if save.commands.iter().any(|c| c.kind == 20) {
++        e.start_match();
++    }
++    let cells = side * side;
++    let planes = TILE_PLANES.len();
++    d.offsets.push(0);
++    for c in &save.commands {
++        if c.kind == 20 || c.player == NATURE {
++            continue;
++        }
++        if c.kind == 22 {
++            if e.end_match().is_err() {
++                e.s.current_command += 1;
++            }
++            continue;
++        }
++        if c.kind == 35 {
++            d.resigned.push(c.n as u8);
++            if e.resign(c.n as u8).is_err() {
++                e.s.current_command += 1;
++            }
++            continue;
++        }
++        let Some(cmd) = e.command_from_raw(c) else {
++            d.skipped += 1;
++            e.s.current_command += 1;
++            continue;
++        };
++        if e.current_player() != c.player {
++            return Err(format!("a record by player {} with player {} to move", c.player, e.current_player()));
++        }
++        let human = e.player(c.player).is_some_and(|p| !p.auto_play);
++        if human && !e.is_over() {
++            let offer = offered(&e);
++            let key = sort_key(&row(&e, c.player, &cmd));
++            match offer.iter().position(|(r, _)| sort_key(r) == key) {
++                Some(pick) => {
++                    let (t0, s0, p0, k0) = (d.tiles.len(), d.scalars.len(), d.players.len(), d.tech.len());
++                    d.tiles.resize(t0 + planes * cells, -1);
++                    d.scalars.resize(s0 + SCALAR_FIELDS.len(), -1);
++                    d.players.resize(p0 + MAX_SEATS * PLAYER_FIELDS.len(), -1);
++                    d.tech.resize(k0 + tech_width, -1);
++                    write_view(&e, &mut d.tiles[t0..], &mut d.scalars[s0..], &mut d.players[p0..], &mut d.tech[k0..]);
++                    for (r, _) in &offer {
++                        d.rows.extend_from_slice(r);
++                    }
++                    d.offsets.push((d.rows.len() / MOVE_FIELDS.len()) as i64);
++                    d.target.push(pick as i32);
++                    d.mover.push(c.player);
++                }
++                None => d.not_offered += 1,
++            }
++        }
++        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.apply_unchecked(cmd))).is_err() {
++            return Err("the engine panicked applying a recorded command".into());
++        }
++    }
++    Ok(d)
++}
++
++/// Replay a recorded game (`initial.bin+current.bin`, a `.state` save or a recorded-game `.json`) on a `side` x
++/// `side` map and return, for every command a human seat played that is one of the rows a `Batch` would offer, the
++/// mover's view as `Batch.views` gives it and the offered rows as `Batch.moves` gives them: a dict of `tiles`
++/// [n, planes, side * side], `scalars`, `players`, `tech`, `offsets` [n + 1], `rows` [m, 6], `target` [n] (the
++/// played row's index within its position's rows), `mover` [n], plus `winners`, `resigned`, `not_offered` and
++/// `skipped`. Raises `ValueError` for a game it cannot read or replay.
++#[pyfunction]
++#[pyo3(signature = (path, side=14))]
++fn replay_decisions<'py>(py: Python<'py>, path: &str, side: usize) -> PyResult<Bound<'py, PyDict>> {
++    let tables = Engine::tables_for(RULES);
++    let tech_width = tables.logic.tech.values().map(|t| t.idx + 1).max().unwrap_or(0).max(0) as usize;
++    let path = path.to_string();
++    let d = py
++        .allow_threads(|| {
++            std::panic::catch_unwind(|| collect_decisions(&path, side, tech_width))
++                .unwrap_or_else(|_| Err("the engine panicked".into()))
++        })
++        .map_err(refuse)?;
++    let n = d.target.len();
++    let m = d.rows.len() / MOVE_FIELDS.len();
++    let out = PyDict::new(py);
++    out.set_item("tiles", PyArray1::from_vec(py, d.tiles).reshape([n, TILE_PLANES.len(), side * side])?)?;
++    out.set_item("scalars", PyArray1::from_vec(py, d.scalars).reshape([n, SCALAR_FIELDS.len()])?)?;
++    out.set_item("players", PyArray1::from_vec(py, d.players).reshape([n, MAX_SEATS, PLAYER_FIELDS.len()])?)?;
++    out.set_item("tech", PyArray1::from_vec(py, d.tech).reshape([n, tech_width])?)?;
++    out.set_item("offsets", PyArray1::from_vec(py, d.offsets))?;
++    out.set_item("rows", PyArray1::from_vec(py, d.rows).reshape([m, MOVE_FIELDS.len()])?)?;
++    out.set_item("target", PyArray1::from_vec(py, d.target))?;
++    out.set_item("mover", PyArray1::from_vec(py, d.mover))?;
++    out.set_item("winners", d.winners)?;
++    out.set_item("resigned", d.resigned)?;
++    out.set_item("not_offered", d.not_offered)?;
++    out.set_item("skipped", d.skipped)?;
++    Ok(out)
++}
++
+ /// Adds the `engine_fast` submodule to `parent` and makes `import polytopia_sim.engine_fast` work.
+ pub fn register(parent: &Bound<'_, PyModule>) -> PyResult<()> {
+     let py = parent.py();
+     let m = PyModule::new(py, "engine_fast")?;
+     m.add_class::<Batch>()?;
++    m.add_function(wrap_pyfunction!(replay_decisions, &m)?)?;
+     m.add("RULES", RULES)?;
+     m.add("MOVE_FIELDS", MOVE_FIELDS.to_vec())?;
+     m.add("PREVIEW_FIELDS", PREVIEW_FIELDS.to_vec())?;

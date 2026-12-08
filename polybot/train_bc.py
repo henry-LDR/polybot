@@ -1,6 +1,8 @@
 """Imitation (behaviour cloning) for one arm: predict the played move, and the game result as the value.
 
-    python -m polybot.train_bc --train "shards/D/train/*.npz" --val "shards/val/*.npz" --out runs/D
+    python -m polybot.train_bc --train "shards/human/es_train/*.npz" --val "shards/human/es_val/*.npz" --out runs/D
+
+--train takes globs joined by commas, or @file with one shard path per line (how arm B mixes in its AI share).
 
 Writes to --out: metrics.jsonl (one line per evaluation), ckpt_best.pt (lowest validation policy loss),
 ckpt_last.pt (to resume with --resume). Early stopping on the validation policy loss.
@@ -17,7 +19,14 @@ import time
 import torch
 
 from polybot import shards
+from polybot.encoding import GLOBAL_DIM, TILE_CHANNELS, encode
 from polybot.model import ModelConfig, PolicyValueNet, losses
+
+
+def forward(model, b, rating_conditioned: bool):
+    """Encode a raw batch already on the device and run the network: (move logits, value logits)."""
+    x, g = encode(b.tiles, b.scalars, b.players, b.tech, b.rating if rating_conditioned else None)
+    return model(x, g, b.moves, b.move_pos)
 
 
 def amp_dtype(device, precision: str):
@@ -30,14 +39,14 @@ def amp_dtype(device, precision: str):
     return {"bf16": torch.bfloat16, "fp16": torch.float16}[precision]
 
 
-def evaluate(model, pattern, args, device, dtype) -> dict:
+def evaluate(model, paths, args, device, dtype) -> dict:
     model.eval()
     tot = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0}
     n = 0
     with torch.no_grad(), torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
-        for b in shards.iterate(pattern, args.batch, args.rating_conditioned, shuffle=False):
+        for b in shards.iterate(paths, 512, shuffle=False, pin=device.type == "cuda"):
             b = b.to(device)
-            logits, value = model(b.tiles, b.globals_, b.moves, b.move_pos)
+            logits, value = forward(model, b, args.rating_conditioned)
             p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, b.tiles.shape[0])
             k = b.tiles.shape[0]
             tot["policy_nll"] += p.item() * k
@@ -68,6 +77,7 @@ def main(argv=None):
     ap.add_argument("--max-steps", type=int, default=0, help="0 = no limit")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
+    ap.add_argument("--val-shards", type=int, default=6, help="validation shards used at each evaluation (all at the end)")
     args = ap.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -76,8 +86,9 @@ def main(argv=None):
     scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16)
     print(json.dumps({"device": str(device), "precision": str(dtype or "fp32")}), flush=True)
     os.makedirs(args.out, exist_ok=True)
-    tile_c, glob_d = shards.shard_shapes(args.train)
-    cfg = ModelConfig(tile_channels=tile_c, global_dim=glob_d + (1 if args.rating_conditioned else 0),
+    train_paths, val_paths = shards.expand(args.train), shards.expand(args.val)
+    val_quick = val_paths[:args.val_shards] if args.val_shards > 0 else val_paths
+    cfg = ModelConfig(tile_channels=TILE_CHANNELS, global_dim=GLOBAL_DIM + (1 if args.rating_conditioned else 0),
                       channels=args.channels, blocks=args.blocks)
     model = PolicyValueNet(cfg).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -100,10 +111,10 @@ def main(argv=None):
     t0, done = time.time(), False
     run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
     while state["epoch"] < args.max_epochs and not done:
-        for b in shards.iterate(args.train, args.batch, args.rating_conditioned, seed=args.seed + state["epoch"]):
+        for b in shards.iterate(train_paths, args.batch, seed=args.seed + state["epoch"], pin=device.type == "cuda"):
             b = b.to(device)
             with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
-                logits, value = model(b.tiles, b.globals_, b.moves, b.move_pos)
+                logits, value = forward(model, b, args.rating_conditioned)
             p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, b.tiles.shape[0])
             loss = p + args.value_coef * v
             opt.zero_grad(set_to_none=True)
@@ -114,12 +125,12 @@ def main(argv=None):
             scaler.update()
             state["step"] += 1
             for k, x in (("policy_nll", p), ("value_bce", v), ("acc", a)):
-                run[k] += x.item()
+                run[k] += x.detach().float()  # summed on the GPU: no sync per step
             run["n"] += 1
             if state["step"] % args.eval_every == 0 or state["step"] == args.max_steps:
-                m = evaluate(model, args.val, args, device, dtype)
+                m = evaluate(model, val_quick, args, device, dtype)
                 rec = {"step": state["step"], "epoch": state["epoch"], "secs": round(time.time() - t0, 1)}
-                rec |= {f"train_{k}": run[k] / max(run["n"], 1) for k in ("policy_nll", "value_bce", "acc")} | m
+                rec |= {f"train_{k}": float(run[k]) / max(run["n"], 1) for k in ("policy_nll", "value_bce", "acc")} | m
                 run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
                 if m["val_policy_nll"] < state["best"]:
                     state["best"], state["bad_evals"] = m["val_policy_nll"], 0
@@ -137,7 +148,12 @@ def main(argv=None):
     save(last_path)
     if not os.path.exists(best_path):
         save(best_path)
-    print(json.dumps({"finished": True, "step": state["step"], "best_val_policy_nll": state["best"]}), flush=True)
+    # the best checkpoint on the whole validation set
+    model.load_state_dict(torch.load(best_path, map_location=device)["model"])
+    final = {"final": True, "step": state["step"], "secs": round(time.time() - t0, 1),
+             "best_val_policy_nll_quick": state["best"]} | evaluate(model, val_paths, args, device, dtype)
+    print(json.dumps(final), file=log, flush=True)
+    print(json.dumps(final), flush=True)
 
 
 if __name__ == "__main__":

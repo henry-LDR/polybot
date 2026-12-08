@@ -1,7 +1,7 @@
 """End-to-end check of shards -> model -> imitation training on a synthetic task the network can learn.
 
-The "expert" always plays the legal move whose source tile is brightest in plane 0, so a working pipeline must beat
-chance by a wide margin. Run: python -m pytest tests  (or python tests/test_bc_smoke.py)
+Positions are random raw views (the engine's layout); the "expert" always plays the legal move whose source tile
+holds the healthiest unit, so a working pipeline must beat chance by a wide margin. Run: python -m pytest tests  (or python tests/test_bc_smoke.py)
 """
 import json
 import os
@@ -14,22 +14,27 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from polybot import shards, train_bc  # noqa: E402
 
 
-def make_shard(path, n, rng, size=8, channels=5, gdim=7):
-    tiles = rng.normal(size=(n, channels, size, size)).astype(np.float16)
+def make_shard(path, n, rng, size=8):
+    cells = size * size
+    tiles = rng.integers(-1, 3, size=(n, 29, cells)).astype(np.int16)
+    tiles[:, 0] = 1  # explored
+    tiles[:, 15] = rng.integers(0, 41, size=(n, cells))  # unit health
     moves, offsets, target = [], [0], []
     for i in range(n):
         k = int(rng.integers(3, 12))
-        src = rng.choice(size * size, size=k, replace=False)
-        rows = np.stack([rng.integers(0, 5, k), src, rng.integers(-1, size * size, k),
+        src = rng.choice(cells, size=k, replace=False)
+        rows = np.stack([rng.integers(1, 16, k), src, rng.integers(-1, cells, k),
                          rng.integers(-1, 20, k), np.full(k, -1), rng.integers(0, 10, k)], axis=1)
         moves.append(rows)
         offsets.append(offsets[-1] + k)
-        target.append(int(np.argmax(tiles[i, 0].reshape(-1)[src].astype(np.float32))))
-    shards.save_shard(path, tiles=tiles, globals=rng.normal(size=(n, gdim)).astype(np.float32),
-                      rating=rng.normal(1600, 200, n).astype(np.float32), moves=np.concatenate(moves).astype(np.int32),
-                      offsets=np.array(offsets, np.int64), target=np.array(target, np.int32),
-                      outcome=rng.integers(0, 2, n).astype(np.float32), game=np.arange(n, dtype=np.int64),
-                      turn=np.zeros(n, np.int16))
+        target.append(int(np.argmax(tiles[i, 15, src])))
+    scalars = np.stack([np.ones(n), rng.integers(0, 30, n), rng.integers(0, 40, n)], axis=1)
+    players = np.full((n, 4, 4), -1)
+    players[:, 0] = [1, 3, 0, 500]
+    shards.save_shard(path, tiles=tiles, scalars=scalars, players=players, tech=np.full((n, 51), -1),
+                      rating=rng.normal(1600, 200, n), moves=np.concatenate(moves), offsets=np.array(offsets),
+                      target=np.array(target), outcome=rng.integers(0, 2, n), game=np.arange(n),
+                      turn=scalars[:, 1])
     counts = np.diff(offsets)
     return float(np.mean(1 / counts)), float(np.mean(np.log(counts)))  # chance accuracy, chance policy loss
 
@@ -45,6 +50,7 @@ def test_bc_learns_synthetic_expert():
                        "--channels", "32", "--blocks", "2", "--batch", "64", "--lr", "2e-3", "--eval-every", "25",
                        "--max-steps", "600", "--max-epochs", "100", "--patience", "3", "--rating-conditioned"])
         recs = [json.loads(l) for l in open(f"{d}/run/metrics.jsonl")]
+        recs = [r for r in recs if not r.get("final")]
         assert os.path.exists(f"{d}/run/ckpt_best.pt")
         best = min(recs, key=lambda r: r["val_policy_nll"])
         print(f"chance acc {chance_acc:.2f}, chance loss {chance_nll:.2f}; best val acc {best['val_acc']:.2f}, "

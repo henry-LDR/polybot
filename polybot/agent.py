@@ -1,0 +1,87 @@
+"""A trained network as a player: picks moves for many games of an `engine_fast.Batch` at once."""
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+from polybot.encoding import encode
+from polybot.model import ModelConfig, PolicyValueNet, segment_log_softmax
+from polybot.shards import RATING_MEAN, RATING_SCALE
+
+RESIGN = 35
+
+
+def load_model(path: str, device) -> tuple[PolicyValueNet, dict]:
+    ck = torch.load(path, map_location=device, weights_only=False)
+    cfg = ModelConfig(**ck["config"])
+    model = PolicyValueNet(cfg).to(device)
+    model.load_state_dict(ck["model"])
+    model.eval()
+    return model, ck
+
+
+def raw_batch(views, offsets, rows, slots: np.ndarray, device):
+    """The raw view tensors and the flat move list of `slots`, on `device`."""
+    tiles, scalars, players, tech = views
+    starts, ends = offsets[slots], offsets[slots + 1]
+    counts = ends - starts
+    total = int(counts.sum())
+    flat_start = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    move_rows = np.repeat(starts - flat_start, counts) + np.arange(total)
+    move_pos = np.repeat(np.arange(len(slots)), counts)
+
+    def t(a, dt=None):
+        a = torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt)))
+        return a.to(device, non_blocking=True)
+
+    return (t(tiles[slots]), t(scalars[slots]), t(players[slots], np.int32), t(tech[slots]),
+            t(rows[move_rows], np.int64), t(move_pos, np.int64), counts, flat_start)
+
+
+class Agent:
+    """Greedy (temperature 0) or sampled play from a checkpoint; Resign is never chosen."""
+
+    def __init__(self, path: str, device, temperature: float = 0.0, rating: float = 2000.0, name: str | None = None):
+        self.model, ck = load_model(path, device)
+        self.name = name or path
+        self.device = device
+        self.temperature = temperature
+        self.rating_conditioned = bool(ck["args"].get("rating_conditioned", False))
+        self.rating = (rating - RATING_MEAN) / RATING_SCALE
+        self.dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.get_device_capability(device) >= (8, 0) \
+            else torch.float16 if device.type == "cuda" else None
+
+    @torch.no_grad()
+    def act(self, views, offsets, rows, slots: np.ndarray, rng: np.random.Generator | None = None):
+        """Row index (within each slot's own list) for every slot in `slots`; also the value estimates."""
+        if len(slots) == 0:
+            return np.zeros(0, np.int64), np.zeros(0, np.float32)
+        tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(
+            views, offsets, rows, slots, self.device)
+        rating = torch.full((len(slots),), self.rating, device=self.device) if self.rating_conditioned else None
+        with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
+            x, g = encode(tiles, scalars, players, tech, rating)
+            logits, value = self.model(x, g, moves, move_pos)
+        logits = logits.float().masked_fill(moves[:, 0] == RESIGN, float("-inf"))
+        n = len(slots)
+        if self.temperature <= 0:
+            best = torch.full((n,), float("-inf"), device=self.device).scatter_reduce(
+                0, move_pos, logits, reduce="amax", include_self=True)
+            is_best = logits >= best[move_pos]
+            # the first best row of each position
+            idx = torch.arange(len(logits), device=self.device)
+            first = torch.full((n,), len(logits), device=self.device, dtype=torch.long).scatter_reduce(
+                0, move_pos[is_best], idx[is_best], reduce="amin", include_self=True)
+            pick = first.cpu().numpy() - flat_start
+        else:
+            logp = segment_log_softmax(logits / self.temperature, move_pos, n)
+            gumbel = -torch.log(-torch.log(torch.rand_like(logp).clamp(1e-9, 1 - 1e-9)))
+            score = logp + gumbel
+            best = torch.full((n,), float("-inf"), device=self.device).scatter_reduce(
+                0, move_pos, score, reduce="amax", include_self=True)
+            idx = torch.arange(len(score), device=self.device)
+            hit = score >= best[move_pos]
+            first = torch.full((n,), len(score), device=self.device, dtype=torch.long).scatter_reduce(
+                0, move_pos[hit], idx[hit], reduce="amin", include_self=True)
+            pick = first.cpu().numpy() - flat_start
+        return pick.astype(np.int64), torch.sigmoid(value.float()).cpu().numpy()

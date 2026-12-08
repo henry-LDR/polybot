@@ -1,23 +1,27 @@
-"""Training shards: one .npz file holds N decisions (positions) and their legal moves.
+"""Training shards: one .npz file holds N decisions (positions) with the mover's raw view and the legal moves.
 
-Arrays in a shard:
-- tiles      float16 [N, C, S, S]  tile feature planes of the mover's fogged view (encoding: polybot/encoding.py)
-- globals    float32 [N, G]        global features of the mover (stars, turn, techs, ...)
-- rating     float32 [N]           the mover's player rating (Elo scale; 1500 for AI and unrated players)
-- moves      int32   [M, 6]        every position's legal moves, concatenated: kind, source, target, option, opponent, price
+Arrays in a shard (the view arrays as the engine gives them; polybot/encoding.py turns them into features):
+- tiles      int16   [N, 29, S*S]  tile planes of the mover's fogged view
+- scalars    int32   [N, 3]        viewer, turn, stars
+- players    int32   [N, 4, 4]     seat, tribe, relation, score: the mover, then the players it has met
+- tech       int16   [N, W]        the mover's techs, -1 padded
+- rating     float32 [N]           the mover's rating (Elo scale; 1500 for the built-in AI)
+- moves      int16   [M, 6]        every position's legal moves, concatenated: kind, source, target, option, opponent, price
 - offsets    int64   [N + 1]       position i's moves are moves[offsets[i]:offsets[i + 1]]
 - target     int32   [N]           index, within the position's own legal list, of the move that was played
-- outcome    float32 [N]           1 if the mover won the game, 0 if they lost
-- game       int64   [N]           row number of the game in data/labels/game_skill_tiers.csv
+- outcome    float32 [N]           1 if the mover won the game, 0 if it lost, 0.5 if the game has no result
+- game       int32   [N]           game number (row of data/labels/game_skill_tiers.csv; AI games count from 1,000,000)
 - turn       int16   [N]           game turn of the decision
 
-Shards are streamed: a few at a time are loaded, shuffled together and cut into batches, so the whole dataset never
-has to fit in memory.
+Shards are streamed: a few at a time are loaded, shuffled together and cut into batches by a background thread, so
+the whole dataset never has to fit in memory and the GPU does not wait.
 """
 from __future__ import annotations
 
 import glob
+import queue
 import random
+import threading
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -25,45 +29,74 @@ import numpy as np
 import torch
 
 RATING_MEAN, RATING_SCALE = 1500.0, 400.0
-KEYS = ("tiles", "globals", "rating", "moves", "offsets", "target", "outcome", "game", "turn")
+KEYS = ("tiles", "scalars", "players", "tech", "rating", "moves", "offsets", "target", "outcome", "game", "turn")
+DTYPES = dict(tiles=np.int16, scalars=np.int32, players=np.int32, tech=np.int16, rating=np.float32, moves=np.int16,
+              offsets=np.int64, target=np.int32, outcome=np.float32, game=np.int32, turn=np.int16)
 
 
 def save_shard(path: str, **arrays) -> None:
     missing = [k for k in KEYS if k not in arrays]
     if missing:
         raise ValueError(f"shard is missing {missing}")
-    np.savez(path, **{k: arrays[k] for k in KEYS})
+    tmp = path + ".tmp.npz"
+    np.savez(tmp, **{k: np.ascontiguousarray(arrays[k], dtype=DTYPES[k]) for k in KEYS})
+    import os
+    os.replace(tmp, path)
+
+
+def concat_positions(parts: list[dict]) -> dict:
+    """Join position dicts (shard layout) into one, fixing up the move offsets."""
+    out = {k: np.concatenate([p[k] for p in parts]) for k in KEYS if k != "offsets"}
+    base = 0
+    offs = [np.zeros(1, np.int64)]
+    for p in parts:
+        offs.append(p["offsets"][1:] + base)
+        base += int(p["offsets"][-1])
+    out["offsets"] = np.concatenate(offs)
+    return out
 
 
 @dataclass
 class Batch:
-    tiles: torch.Tensor  # [B, C, S, S]
-    globals_: torch.Tensor  # [B, G (+1 if rating-conditioned)]
+    tiles: torch.Tensor  # [B, 29, S*S] int16
+    scalars: torch.Tensor  # [B, 3]
+    players: torch.Tensor  # [B, 4, 4]
+    tech: torch.Tensor  # [B, W]
+    rating: torch.Tensor  # [B] normalised: (rating - 1500) / 400
     moves: torch.Tensor  # [M, 6]
     move_pos: torch.Tensor  # [M]
     target_flat: torch.Tensor  # [B] index into the flat move list
     outcome: torch.Tensor  # [B]
 
+    FIELDS = ("tiles", "scalars", "players", "tech", "rating", "moves", "move_pos", "target_flat", "outcome")
+
     def to(self, device) -> "Batch":
-        return Batch(*(t.to(device, non_blocking=True) for t in
-                       (self.tiles, self.globals_, self.moves, self.move_pos, self.target_flat, self.outcome)))
+        return Batch(*(getattr(self, f).to(device, non_blocking=True) for f in self.FIELDS))
+
+    def pin(self) -> "Batch":
+        return Batch(*(getattr(self, f).pin_memory() for f in self.FIELDS))
+
+    def __len__(self) -> int:
+        return self.tiles.shape[0]
 
 
-def _make_batch(sh: dict, idx: np.ndarray, rating_conditioned: bool) -> Batch:
+def make_batch(sh: dict, idx: np.ndarray) -> Batch:
     off = sh["offsets"]
     starts, ends = off[idx], off[idx + 1]
     counts = ends - starts
-    move_rows = np.concatenate([np.arange(s, e) for s, e in zip(starts, ends)])
-    move_pos = np.repeat(np.arange(len(idx)), counts)
+    total = int(counts.sum())
+    # the rows of every chosen position, without a Python loop
     flat_start = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    move_rows = np.repeat(starts - flat_start, counts) + np.arange(total)
+    move_pos = np.repeat(np.arange(len(idx)), counts)
     target_flat = flat_start + sh["target"][idx]
-    g = sh["globals"][idx].astype(np.float32)
-    if rating_conditioned:
-        r = (sh["rating"][idx].astype(np.float32) - RATING_MEAN) / RATING_SCALE
-        g = np.concatenate([g, r[:, None]], axis=1)
+    rating = (sh["rating"][idx].astype(np.float32) - RATING_MEAN) / RATING_SCALE
     return Batch(
-        tiles=torch.from_numpy(sh["tiles"][idx].astype(np.float32)),
-        globals_=torch.from_numpy(g),
+        tiles=torch.from_numpy(sh["tiles"][idx]),
+        scalars=torch.from_numpy(sh["scalars"][idx].astype(np.int32)),
+        players=torch.from_numpy(sh["players"][idx].astype(np.int32)),
+        tech=torch.from_numpy(sh["tech"][idx]),
+        rating=torch.from_numpy(rating),
         moves=torch.from_numpy(sh["moves"][move_rows].astype(np.int64)),
         move_pos=torch.from_numpy(move_pos.astype(np.int64)),
         target_flat=torch.from_numpy(target_flat.astype(np.int64)),
@@ -71,48 +104,74 @@ def _make_batch(sh: dict, idx: np.ndarray, rating_conditioned: bool) -> Batch:
     )
 
 
-def iterate(pattern: str | list[str], batch_size: int, rating_conditioned: bool, shuffle: bool = True,
-            shards_at_once: int = 4, seed: int = 0) -> Iterator[Batch]:
-    """One pass over the shards matching `pattern`, as batches."""
-    paths = sorted(glob.glob(pattern)) if isinstance(pattern, str) else list(pattern)
+def expand(patterns: str | list[str]) -> list[str]:
+    """Shard paths from globs; several globs may be joined with commas. A path may be given as `@listfile`."""
+    if isinstance(patterns, str):
+        patterns = [p for p in patterns.split(",") if p]
+    paths: list[str] = []
+    for p in patterns:
+        if p.startswith("@"):
+            paths += [line.strip() for line in open(p[1:]) if line.strip()]
+        else:
+            found = sorted(glob.glob(p))
+            if not found:
+                raise FileNotFoundError(f"no shards match {p}")
+            paths += found
+    return paths
+
+
+def _batches(paths: list[str], batch_size: int, shuffle: bool, shards_at_once: int, seed: int) -> Iterator[Batch]:
     rng = random.Random(seed)
+    nrng = np.random.default_rng(seed)
+    paths = list(paths)
     if shuffle:
         rng.shuffle(paths)
     for i in range(0, len(paths), shards_at_once):
-        loaded = [dict(np.load(p)) for p in paths[i:i + shards_at_once]]
-        for sh in loaded:
-            # check the shard's own consistency once
+        group = [dict(np.load(p)) for p in paths[i:i + shards_at_once]]
+        for sh in group:
             assert sh["offsets"][-1] == len(sh["moves"]) and len(sh["offsets"]) == len(sh["target"]) + 1
-        order = [(j, k) for j, sh in enumerate(loaded) for k in range(len(sh["target"]))]
-        if shuffle:
-            rng.shuffle(order)
-        for b in range(0, len(order), batch_size):
-            chunk = order[b:b + batch_size]
-            # batches are built per shard (arrays differ in size), then concatenated
-            parts = []
-            for j in sorted({j for j, _ in chunk}):
-                idx = np.array([k for jj, k in chunk if jj == j])
-                parts.append(_make_batch(loaded[j], idx, rating_conditioned))
-            yield _concat(parts)
+        sh = group[0] if len(group) == 1 else concat_positions(group)
+        del group
+        n = len(sh["target"])
+        order = nrng.permutation(n) if shuffle else np.arange(n)
+        for b in range(0, n, batch_size):
+            idx = order[b:b + batch_size]
+            if shuffle and len(idx) < batch_size // 2:
+                continue  # drop a small remainder while training
+            yield make_batch(sh, np.sort(idx))
 
 
-def _concat(parts: list[Batch]) -> Batch:
-    if len(parts) == 1:
-        return parts[0]
-    pos_base = np.cumsum([0] + [p.tiles.shape[0] for p in parts[:-1]])
-    move_base = np.cumsum([0] + [p.moves.shape[0] for p in parts[:-1]])
-    return Batch(
-        tiles=torch.cat([p.tiles for p in parts]),
-        globals_=torch.cat([p.globals_ for p in parts]),
-        moves=torch.cat([p.moves for p in parts]),
-        move_pos=torch.cat([p.move_pos + int(pb) for p, pb in zip(parts, pos_base)]),
-        target_flat=torch.cat([p.target_flat + int(mb) for p, mb in zip(parts, move_base)]),
-        outcome=torch.cat([p.outcome for p in parts]),
-    )
+def iterate(pattern: str | list[str], batch_size: int, shuffle: bool = True, shards_at_once: int = 4, seed: int = 0,
+            prefetch: int = 6, pin: bool = False) -> Iterator[Batch]:
+    """One pass over the shards matching `pattern`, as batches, built by a background thread."""
+    paths = expand(pattern)
+    q: queue.Queue = queue.Queue(maxsize=prefetch)
+    done = object()
+    err: list[BaseException] = []
+
+    def work():
+        try:
+            for bt in _batches(paths, batch_size, shuffle, shards_at_once, seed):
+                q.put(bt.pin() if pin else bt)
+        except BaseException as e:  # surfaced in the consumer
+            err.append(e)
+        finally:
+            q.put(done)
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    while True:
+        item = q.get()
+        if item is done:
+            break
+        yield item
+    if err:
+        raise err[0]
 
 
-def shard_shapes(pattern: str) -> tuple[int, int]:
-    """(tile channels, global features) of the first shard, to size the model."""
-    path = sorted(glob.glob(pattern))[0]
-    with np.load(path) as sh:
-        return int(sh["tiles"].shape[1]), int(sh["globals"].shape[1])
+def count_positions(pattern: str | list[str]) -> int:
+    n = 0
+    for p in expand(pattern):
+        with np.load(p) as sh:
+            n += len(sh["target"])
+    return n
