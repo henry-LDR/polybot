@@ -197,6 +197,8 @@ def main(argv=None):
     ap.add_argument("--max-turns", type=int, default=60)
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="skip pairings already in --out with the same number of games (same seeds and settings)")
     args = ap.parse_args(argv)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     agents = []
@@ -212,6 +214,10 @@ def main(argv=None):
         pairings += [(a, diff) for a in agents]
     for a, b in pairings:
         key = f"{name_of(a)} vs {name_of(b)}"
+        done = results.get(key)
+        if args.skip_existing and done and done.get("games") == 2 * len(seeds) and "opening" in done:
+            print(json.dumps({key: "already in " + args.out}), flush=True)
+            continue
         t0 = time.time()
         r = match(a, b, seeds, max_turns=args.max_turns, workers=args.workers)
         r["secs"] = round(time.time() - t0, 1)
