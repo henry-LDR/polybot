@@ -78,6 +78,16 @@ def main(argv=None):
             lines.append(f"| {arm} | {f['val_acc']:.3f} | {f['val_policy_nll']:.3f} | {f['val_value_bce']:.3f} | "
                          f"{steps} | {len(ev)} |")
     lines.append("")
+    ai_stage = last_final(os.path.join(args.runs, "C1", "metrics.jsonl"))
+    ai_on_human = last_final(os.path.join(args.runs, "C1_on_human", "metrics.jsonl"))
+    if ai_stage:
+        summary["imitation"]["C_ai_stage"] = {"final": ai_stage, "on_human_val": ai_on_human,
+                                              "evals": evals(os.path.join(args.runs, "C1", "metrics.jsonl"))}
+        lines.append(f"Arm C's AI stage alone (before the human fine-tune): move match {ai_stage['val_acc']:.3f} on "
+                     f"held-out built-in AI games" + (f", {ai_on_human['val_acc']:.3f} on the human validation set "
+                                                       f"(policy loss {ai_on_human['val_policy_nll']:.3f})"
+                                                       if ai_on_human else "") + ".")
+        lines.append("")
     for arm in ARMS:
         p = ppo_summary(os.path.join(args.runs, f"{arm}_ppo", "metrics.jsonl"))
         if p:
