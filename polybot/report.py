@@ -145,8 +145,8 @@ def main(argv=None):
                 lines.append(f"| {arm} | {1 - r['score']:.3f} | {r['losses']}-{r['wins']}-{r['draws']} |")
         lines.append("")
     os.makedirs(args.results, exist_ok=True)
-    json.dump(summary, open(os.path.join(args.results, "summary.json"), "w"), indent=1)
-    open(os.path.join(args.results, "README.md"), "w").write("\n".join(lines) + "\n")
+    json.dump(summary, open(os.path.join(args.results, "summary.json"), "w", encoding="utf-8"), indent=1)
+    open(os.path.join(args.results, "README.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
 
 
