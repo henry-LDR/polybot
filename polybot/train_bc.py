@@ -59,7 +59,7 @@ def evaluate(model, paths, args, device, dtype) -> dict:
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--train", required=True, help="glob of training shards")
+    ap.add_argument("--train", default="", help="globs of training shards")
     ap.add_argument("--val", required=True, help="glob of validation shards (held-out players)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--init", default=None, help="checkpoint to start from (arm C's second stage)")
@@ -77,6 +77,7 @@ def main(argv=None):
     ap.add_argument("--max-steps", type=int, default=0, help="0 = no limit")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
+    ap.add_argument("--eval-only", action="store_true", help="evaluate --init on all of --val and exit")
     ap.add_argument("--val-shards", type=int, default=6, help="validation shards used at each evaluation (all at the end)")
     args = ap.parse_args(argv)
 
@@ -86,7 +87,8 @@ def main(argv=None):
     scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16)
     print(json.dumps({"device": str(device), "precision": str(dtype or "fp32")}), flush=True)
     os.makedirs(args.out, exist_ok=True)
-    train_paths, val_paths = shards.expand(args.train), shards.expand(args.val)
+    train_paths = shards.expand(args.train) if not args.eval_only else []
+    val_paths = shards.expand(args.val)
     val_quick = val_paths[:args.val_shards] if args.val_shards > 0 else val_paths
     cfg = ModelConfig(tile_channels=TILE_CHANNELS, global_dim=GLOBAL_DIM + (1 if args.rating_conditioned else 0),
                       channels=args.channels, blocks=args.blocks)
@@ -102,6 +104,11 @@ def main(argv=None):
     elif args.init:
         model.load_state_dict(torch.load(args.init, map_location=device)["model"])
     log = open(os.path.join(args.out, "metrics.jsonl"), "a")
+    if args.eval_only:
+        rec = {"final": True, "eval_only": args.init} | evaluate(model, val_paths, args, device, dtype)
+        print(json.dumps(rec), file=log, flush=True)
+        print(json.dumps(rec), flush=True)
+        return
 
     def save(path):
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(), "state": state,

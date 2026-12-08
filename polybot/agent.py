@@ -62,7 +62,7 @@ class Agent:
         with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
             x, g = encode(tiles, scalars, players, tech, rating)
             logits, value = self.model(x, g, moves, move_pos)
-        logits = logits.float().masked_fill(moves[:, 0] == RESIGN, float("-inf"))
+        logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
         n = len(slots)
         if self.temperature <= 0:
             best = torch.full((n,), float("-inf"), device=self.device).scatter_reduce(
