@@ -1,0 +1,40 @@
+# The four starting models of the bake-off (docs/plan.md). Everything not set per arm comes from `common`.
+common:
+  map_size: 14          # Small maps: 9,736 of the 11,879 readable human games are 14 x 14
+  mode: might           # win by taking every capital (tournament format)
+  players: 2
+  split: data/labels/splits.csv   # held-out players; their games are never trained on by any arm
+  model: {channels: 96, blocks: 6}
+  bc: {batch: 256, lr: 3.0e-4, weight_decay: 1.0e-4, value_coef: 0.5, max_epochs: 10, eval_every: 2000, patience: 3}
+  ppo_round: {updates: 300, rollout_decisions: 65536, lr: 3.0e-5, epochs: 2, clip: 0.2, gamma: 1.0, lam: 0.95,
+              kl_coef: 0.02, ent_coef: 0.005, value_both_seats: true}
+  eval:
+    seeds: 200          # each played twice with seats swapped -> 400 games per pairing
+    seed_range: [900000, 900199]   # never used in training
+    greedy: true        # both sides play their top move
+    opponents: [round_robin, builtin_crazy]
+
+arms:
+  A:
+    desc: all human games, rating-conditioned
+    stages:
+      - {human_tiers: [elite, strong, middle, low, unknown skill], rating_conditioned: true, ai_share: 0.0}
+    play_rating: 2000   # rating fed to the network at play time
+  B:
+    desc: elite + strong human games, plus built-in AI games
+    stages:
+      - {human_tiers: [elite, strong], ai_share: 0.15}
+  C:
+    desc: built-in AI first, then fine-tune on elite + strong
+    stages:
+      - {human_tiers: [], ai_share: 1.0, ai_positions: 3000000}
+      - {human_tiers: [elite, strong], ai_share: 0.0, init: previous}
+  D:
+    desc: elite + strong human games only
+    stages:
+      - {human_tiers: [elite, strong], ai_share: 0.0}
+
+ai_games:
+  difficulties: [hard, crazy]   # built-in AI plays both seats
+  tribes: all_normal
+  map_types: [continents, pangea, archipelago, lakes, dryland, waterworld]

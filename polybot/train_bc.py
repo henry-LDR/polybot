@@ -1,0 +1,126 @@
+"""Imitation (behaviour cloning) for one arm: predict the played move, and the game result as the value.
+
+    python -m polybot.train_bc --train "shards/D/train/*.npz" --val "shards/val/*.npz" --out runs/D
+
+Writes to --out: metrics.jsonl (one line per evaluation), ckpt_best.pt (lowest validation policy loss),
+ckpt_last.pt (to resume with --resume). Early stopping on the validation policy loss.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import math
+import os
+import time
+
+import torch
+
+from polybot import shards
+from polybot.model import ModelConfig, PolicyValueNet, losses
+
+
+def evaluate(model, pattern, args, device) -> dict:
+    model.eval()
+    tot = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0}
+    n = 0
+    with torch.no_grad(), torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
+        for b in shards.iterate(pattern, args.batch, args.rating_conditioned, shuffle=False):
+            b = b.to(device)
+            logits, value = model(b.tiles, b.globals_, b.moves, b.move_pos)
+            p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, b.tiles.shape[0])
+            k = b.tiles.shape[0]
+            tot["policy_nll"] += p.item() * k
+            tot["value_bce"] += v.item() * k
+            tot["acc"] += a.item() * k
+            n += k
+    model.train()
+    return {f"val_{k}": v / max(n, 1) for k, v in tot.items()} | {"val_positions": n}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--train", required=True, help="glob of training shards")
+    ap.add_argument("--val", required=True, help="glob of validation shards (held-out players)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--init", default=None, help="checkpoint to start from (arm C's second stage)")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--rating-conditioned", action="store_true")
+    ap.add_argument("--channels", type=int, default=96)
+    ap.add_argument("--blocks", type=int, default=6)
+    ap.add_argument("--batch", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--value-coef", type=float, default=0.5)
+    ap.add_argument("--max-epochs", type=int, default=10)
+    ap.add_argument("--eval-every", type=int, default=2000, help="steps between validations")
+    ap.add_argument("--patience", type=int, default=3, help="validations without improvement before stopping")
+    ap.add_argument("--max-steps", type=int, default=0, help="0 = no limit")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+
+    torch.manual_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    os.makedirs(args.out, exist_ok=True)
+    tile_c, glob_d = shards.shard_shapes(args.train)
+    cfg = ModelConfig(tile_channels=tile_c, global_dim=glob_d + (1 if args.rating_conditioned else 0),
+                      channels=args.channels, blocks=args.blocks)
+    model = PolicyValueNet(cfg).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    state = {"step": 0, "epoch": 0, "best": math.inf, "bad_evals": 0}
+    last_path, best_path = os.path.join(args.out, "ckpt_last.pt"), os.path.join(args.out, "ckpt_best.pt")
+    if args.resume and os.path.exists(last_path):
+        ck = torch.load(last_path, map_location=device)
+        model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); state = ck["state"]
+    elif args.init:
+        model.load_state_dict(torch.load(args.init, map_location=device)["model"])
+    log = open(os.path.join(args.out, "metrics.jsonl"), "a")
+
+    def save(path):
+        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "state": state,
+                    "config": dataclasses.asdict(cfg), "args": vars(args)}, path + ".tmp")
+        os.replace(path + ".tmp", path)
+
+    t0, done = time.time(), False
+    run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
+    while state["epoch"] < args.max_epochs and not done:
+        for b in shards.iterate(args.train, args.batch, args.rating_conditioned, seed=args.seed + state["epoch"]):
+            b = b.to(device)
+            with torch.autocast(device.type, enabled=device.type == "cuda", dtype=torch.bfloat16):
+                logits, value = model(b.tiles, b.globals_, b.moves, b.move_pos)
+            p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, b.tiles.shape[0])
+            loss = p + args.value_coef * v
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            state["step"] += 1
+            for k, x in (("policy_nll", p), ("value_bce", v), ("acc", a)):
+                run[k] += x.item()
+            run["n"] += 1
+            if state["step"] % args.eval_every == 0 or state["step"] == args.max_steps:
+                m = evaluate(model, args.val, args, device)
+                rec = {"step": state["step"], "epoch": state["epoch"], "secs": round(time.time() - t0, 1)}
+                rec |= {f"train_{k}": run[k] / max(run["n"], 1) for k in ("policy_nll", "value_bce", "acc")} | m
+                run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
+                if m["val_policy_nll"] < state["best"]:
+                    state["best"], state["bad_evals"] = m["val_policy_nll"], 0
+                    save(best_path)
+                else:
+                    state["bad_evals"] += 1
+                save(last_path)
+                print(json.dumps(rec), file=log, flush=True)
+                print(json.dumps(rec), flush=True)
+                if state["bad_evals"] >= args.patience or state["step"] == args.max_steps:
+                    done = True
+                    break
+        else:
+            state["epoch"] += 1
+    save(last_path)
+    if not os.path.exists(best_path):
+        save(best_path)
+    print(json.dumps({"finished": True, "step": state["step"], "best_val_policy_nll": state["best"]}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,33 @@
+diff --git a/src/engine/load.rs b/src/engine/load.rs
+index c6d8270..e157393 100644
+--- a/src/engine/load.rs
++++ b/src/engine/load.rs
+@@ -7,6 +7,11 @@ use crate::{
+ };
+ 
+ /// LZ4 block decompression (no frame header).
++/// Analysis hook: per player, what the loader read (accounts included), in load order.
++#[derive(Clone, Debug)]
++pub struct LoadedPlayer { pub id: u8, pub account: String, pub auto_play: bool, pub handicap: i32, pub tribe: i32, pub score: u32, pub end_score: u32, pub cities: u16, pub tech_count: usize, pub kills: u32, pub casualties: u32, pub killed_turn: u32, pub resigned_at: i32, pub wiped_at: i32, pub resigned_turn: i32 }
++thread_local! { pub static LOADED_PLAYERS: std::cell::RefCell<Vec<LoadedPlayer>> = const { std::cell::RefCell::new(Vec::new()) }; }
++
+ pub fn lz4_block(src: &[u8]) -> Result<Vec<u8>, String> {
+     let mut out: Vec<u8> = Vec::with_capacity(src.len() * 6);
+     let mut i = 0usize;
+@@ -306,7 +311,7 @@ pub(crate) fn read_game_state(r: &mut Reader) -> Result<GameState, String> {
+         for _ in 0..n {
+             let id = r.u8()?;
+             let _name = r.string()?;
+-            let _account = r.string()?;
++            let account = r.string()?;
+             let auto_play = r.bool()?;
+             let start_tile = r.wc()?;
+             let tribe = i32::from(r.u16()?);
+@@ -414,6 +419,7 @@ pub(crate) fn read_game_state(r: &mut Reader) -> Result<GameState, String> {
+                 );
+             }
+             s.players.push(PlayerState { id, handicap, currency, score, tribe, auto_play, start_tile });
++            LOADED_PLAYERS.with(|v| v.borrow_mut().push(LoadedPlayer { id, account: account.clone(), auto_play, handicap, tribe, score, end_score, cities, tech_count: tech.len(), kills, casualties, killed_turn, resigned_at, wiped_at, resigned_turn }));
+             s.player_runtime.push(PlayerRuntime {
+                 player: id,
+                 tribe_mix: i32::from(tribe_mix),

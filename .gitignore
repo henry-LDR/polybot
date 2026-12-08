@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+runs/
+shards/
+out/
+*.pt
+.ipynb_checkpoints/
