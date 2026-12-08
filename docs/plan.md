@@ -36,11 +36,24 @@ A vs D isolates the extra tiers; B vs D isolates the AI share; C vs D isolates A
 |---|---|
 | Tier labels and held-out split | done (data/labels/) |
 | Network, shard format, imitation trainer | done; smoke test passes (tests/test_bc_smoke.py) |
-| Decision exporter: replay each recorded game in polytopia-sim, write the mover's view, legal list and played move | next |
-| Built-in AI game generator (Hard/Crazy self-play) through the same exporter | next |
-| Encoding: engine view planes -> model features | next |
-| Arena: round-robin and vs built-in AI | after the exporter |
-| PPO round (pool, KL anchor to the clone, value on both seats) | after the arena |
+| Decision exporter (`polybot/export_human.py`, `replay_decisions` in the bindings patch) | done: es_train 1.53M positions (3,603 games), rest_train 1.46M (4,105), es_val 325K (750); 6 of 3.3M human commands were not in the offered list |
+| Built-in AI games (`polybot/gen_ai.py`, hard/crazy both seats) | done: 3M positions |
+| Encoding (`polybot/encoding.py`): 243 tile planes, 107 globals, computed on the GPU from raw views | done |
+| Imitation runs A-D | see results/ |
+| Arena (`polybot/arena.py`): round-robin and vs built-in AI | see results/ |
+| PPO round (`polybot/ppo.py`: self-play + pool, KL anchor to the clone, both seats) | see results/ |
+
+### Changes from the original settings, and why
+
+- **Epoch cap 4 for every arm** (was 10 with early stopping): one 35 W laptop GPU trains about 1,100-2,500
+  positions a second, so 10 epochs of arm A alone would take most of a day. Early stopping (patience 3 evaluations)
+  still applies; arm D was started with the old cap and stopped after its step-24,000 evaluation (4 epochs).
+- **Arm C's AI stage: 2 epochs** over the 3M AI positions, then 4 on elite + strong. Arm B's AI share: 14 AI
+  shards (about 280K positions, 15% of its data).
+- **The PPO round is much shorter** than 300 updates x 65,536 decisions (that is about 20M decisions an arm); every
+  arm gets the same smaller budget, recorded in results/.
+- **All training ran locally.** The Colab browser link stopped answering during the first Colab job (a simulator
+  build), and reconnecting needs a click in the browser.
 
 ## Compute
 

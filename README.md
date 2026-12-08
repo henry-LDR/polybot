@@ -10,12 +10,20 @@ Unofficial fan project, not affiliated with Midjiwan AB.
 | Path | What |
 |---|---|
 | `polybot/model.py` | policy/value network: residual CNN, one logit per legal move, win-probability head |
-| `polybot/shards.py` | training shard format and streaming loader |
+| `polybot/encoding.py` | the engine's raw view of the mover -> 243 tile planes and 107 global features, on the GPU |
+| `polybot/shards.py` | training shard format (raw views + legal moves) and a prefetching loader |
+| `polybot/export_human.py` | replays recorded games in polytopia-sim and writes every human decision as a position |
+| `polybot/gen_ai.py` | built-in AI (hard/crazy) self-play games as shards |
 | `polybot/train_bc.py` | imitation training with early stopping on held-out players |
+| `polybot/agent.py`, `polybot/arena.py` | a checkpoint as a player; seat-swapped matches and games vs the built-in AI |
+| `polybot/ppo.py` | one PPO round: self-play plus a frozen pool, KL anchor to the clone |
+| `polybot/report.py` | collects the numbers into `results/` |
 | `configs/arms.yaml` | the four arms and shared settings |
-| `data/labels/` | skill tier of every game (`game_skill_tiers.csv`) and the train/validation split (`splits.csv`) |
-| `analysis/` | how the labels were made: game extractor (a patch to polytopia-sim), player ratings, tiers, split |
+| `data/labels/` | skill tier of every game, the train/validation split, per-game player ratings |
+| `analysis/` | how the labels were made; `sim_patch/bindings.patch` adds replay and AI-seat calls to the simulator's Python bindings |
+| `scripts/colab_setup.sh` | builds the patched bindings and exports the shards on a Linux/Colab runtime |
 | `notebooks/colab_runner.ipynb` | sets up a Colab runtime and runs a training job in the background |
+| `results/` | the bake-off's results |
 | `tests/` | `test_bc_smoke.py`: shards -> model -> training on a task with a known answer |
 
 ## Dependencies
@@ -29,6 +37,12 @@ Unofficial fan project, not affiliated with Midjiwan AB.
 
 ```
 pip install -r requirements.txt
+# the simulator's Python bindings, patched (see analysis/sim_patch/):
+git clone https://github.com/Kenzim/polytopia-sim && cd polytopia-sim && git checkout a272e23   && git apply ../polybot/analysis/sim_patch/bindings.patch && cd python && maturin develop --release
 python tests/test_bc_smoke.py
-python -m polybot.train_bc --train "shards/D/train/*.npz" --val "shards/val/*.npz" --out runs/D
+python -m polybot.export_human --games ../polytopia-matches/games --out shards/human
+python -m polybot.gen_ai --out shards/ai --positions 3000000
+python -m polybot.train_bc --train "shards/human/es_train/*.npz" --val "shards/human/es_val/*.npz" --out runs/D
+python -m polybot.arena --models D=runs/D/ckpt_best.pt --vs crazy --seeds 200 --out results/d_vs_crazy.json
+python -m polybot.ppo --init runs/D/ckpt_best.pt --out runs/D_ppo
 ```

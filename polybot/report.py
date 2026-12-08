@@ -1,0 +1,116 @@
+"""Collect the bake-off's numbers into results/summary.json and a markdown table.
+
+    python -m polybot.report --runs ../work/runs --results results
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+
+ARMS = ["A", "B", "C", "D"]
+
+
+def last_final(path: str) -> dict | None:
+    if not os.path.exists(path):
+        return None
+    finals = [json.loads(line) for line in open(path) if '"final"' in line]
+    return finals[-1] if finals else None
+
+
+def evals(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        return []
+    return [json.loads(line) for line in open(path) if '"step"' in line and '"final"' not in line]
+
+
+def ppo_summary(path: str) -> dict | None:
+    if not os.path.exists(path):
+        return None
+    recs = [json.loads(line) for line in open(path) if '"update"' in line]
+    if not recs:
+        return None
+    won = sum(r["vs_pool_won"] for r in recs)
+    lost = sum(r["vs_pool_lost"] for r in recs)
+    games = sum(r["vs_pool_games"] for r in recs)
+    return {"updates": len(recs), "positions": sum(r["positions"] for r in recs),
+            "secs": round(sum(r["play_secs"] + r["update_secs"] for r in recs)),
+            "vs_pool": f"{won}-{lost} of {games}", "last": recs[-1]}
+
+
+def table(results: dict, names: list[str], label: str) -> list[str]:
+    out = [f"### {label}", "", "| | " + " | ".join(names) + " | vs Crazy | vs Hard |", "|---" * (len(names) + 3) + "|"]
+    for a in names:
+        cells = []
+        for b in names:
+            if a == b:
+                cells.append("–")
+                continue
+            r = results.get(f"{a} vs {b}")
+            if r:
+                cells.append(f"{r['score']:.3f}")
+            else:
+                r = results.get(f"{b} vs {a}")
+                cells.append(f"{1 - r['score']:.3f}" if r else "")
+        for d in ("crazy", "hard"):
+            r = results.get(f"{a} vs {d}")
+            cells.append(f"{r['score']:.3f} ({r['wins']}-{r['losses']}-{r['draws']})" if r else "")
+        out.append(f"| **{a}** | " + " | ".join(cells) + " |")
+    out += ["", "Scores are from the row's side (win 1, draw 0.5); 400 games per pairing unless noted.", ""]
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", required=True)
+    ap.add_argument("--results", required=True)
+    args = ap.parse_args(argv)
+    summary = {"imitation": {}, "ppo": {}, "arena": {}}
+    lines = ["# Bake-off results", ""]
+    lines += ["## Imitation (validation: every elite/strong game of the 61 held-out players, 14x14 Might)", "",
+              "| Arm | move match (top-1) | policy loss | value loss | steps | evaluations |", "|---|---|---|---|---|---|"]
+    for arm in ARMS:
+        f = last_final(os.path.join(args.runs, arm, "metrics.jsonl"))
+        ev = evals(os.path.join(args.runs, arm, "metrics.jsonl"))
+        summary["imitation"][arm] = {"final": f, "evals": ev}
+        if f:
+            steps = f.get("step", ev[-1]["step"] if ev else "")
+            lines.append(f"| {arm} | {f['val_acc']:.3f} | {f['val_policy_nll']:.3f} | {f['val_value_bce']:.3f} | "
+                         f"{steps} | {len(ev)} |")
+    lines.append("")
+    for arm in ARMS:
+        p = ppo_summary(os.path.join(args.runs, f"{arm}_ppo", "metrics.jsonl"))
+        if p:
+            summary["ppo"][arm] = p
+    if summary["ppo"]:
+        lines += ["## PPO round", "", "| Arm | updates | learner positions | minutes | vs pool (W-L of games) |",
+                  "|---|---|---|---|---|"]
+        for arm, p in summary["ppo"].items():
+            lines.append(f"| {arm} | {p['updates']} | {p['positions']:,} | {p['secs'] / 60:.0f} | {p['vs_pool']} |")
+        lines.append("")
+    for name, label, names in (("raw_clones.json", "Raw clones", ARMS),
+                               ("after_ppo.json", "After the PPO round", [f"{a}+ppo" for a in ARMS])):
+        path = os.path.join(args.results, name)
+        if os.path.exists(path):
+            res = json.load(open(path))
+            summary["arena"][name] = res
+            lines += table(res, names, label)
+    path = os.path.join(args.results, "ppo_gain.json")
+    if os.path.exists(path):
+        res = json.load(open(path))
+        summary["arena"]["ppo_gain.json"] = res
+        lines += ["### Each arm after its PPO round against its own clone", "",
+                  "| Arm | score of the PPO model | W-L-D |", "|---|---|---|"]
+        for arm in ARMS:
+            r = res.get(f"{arm} vs {arm}+ppo")
+            if r:
+                lines.append(f"| {arm} | {1 - r['score']:.3f} | {r['losses']}-{r['wins']}-{r['draws']} |")
+        lines.append("")
+    os.makedirs(args.results, exist_ok=True)
+    json.dump(summary, open(os.path.join(args.results, "summary.json"), "w"), indent=1)
+    open(os.path.join(args.results, "README.md"), "w").write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()

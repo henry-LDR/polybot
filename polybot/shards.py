@@ -130,15 +130,30 @@ def _batches(paths: list[str], batch_size: int, shuffle: bool, shards_at_once: i
         group = [dict(np.load(p)) for p in paths[i:i + shards_at_once]]
         for sh in group:
             assert sh["offsets"][-1] == len(sh["moves"]) and len(sh["offsets"]) == len(sh["target"]) + 1
-        sh = group[0] if len(group) == 1 else concat_positions(group)
-        del group
-        n = len(sh["target"])
+        # positions are drawn across the group's shards without joining them (joining doubled peak memory)
+        sizes = np.array([len(sh["target"]) for sh in group])
+        bounds = np.concatenate([[0], np.cumsum(sizes)])
+        n = int(bounds[-1])
         order = nrng.permutation(n) if shuffle else np.arange(n)
         for b in range(0, n, batch_size):
-            idx = order[b:b + batch_size]
+            idx = np.sort(order[b:b + batch_size])
             if shuffle and len(idx) < batch_size // 2:
                 continue  # drop a small remainder while training
-            yield make_batch(sh, np.sort(idx))
+            which = np.searchsorted(bounds, idx, side="right") - 1
+            parts = [make_batch(group[j], idx[which == j] - bounds[j]) for j in np.unique(which)]
+            yield parts[0] if len(parts) == 1 else merge_batches(parts)
+        del group
+
+
+def merge_batches(parts: list[Batch]) -> Batch:
+    pos_base = np.cumsum([0] + [len(p) for p in parts[:-1]])
+    move_base = np.cumsum([0] + [p.moves.shape[0] for p in parts[:-1]])
+    cat = lambda f: torch.cat([getattr(p, f) for p in parts])  # noqa: E731
+    return Batch(tiles=cat("tiles"), scalars=cat("scalars"), players=cat("players"), tech=cat("tech"),
+                 rating=cat("rating"), moves=cat("moves"),
+                 move_pos=torch.cat([p.move_pos + int(b) for p, b in zip(parts, pos_base)]),
+                 target_flat=torch.cat([p.target_flat + int(b) for p, b in zip(parts, move_base)]),
+                 outcome=cat("outcome"))
 
 
 def iterate(pattern: str | list[str], batch_size: int, shuffle: bool = True, shards_at_once: int = 4, seed: int = 0,
