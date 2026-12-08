@@ -48,7 +48,10 @@ A vs D isolates the extra tiers; B vs D isolates the AI share; C vs D isolates A
 - **Epoch cap 4 for every arm** (was 10 with early stopping): one 35 W laptop GPU trains about 1,100-2,500
   positions a second, so 10 epochs of arm A alone would take most of a day. Early stopping (patience 3 evaluations)
   still applies; arm D was started with the old cap and stopped after its step-24,000 evaluation (4 epochs).
-- **Arm C's AI stage: 2 epochs** over the 3M AI positions, then 4 on elite + strong. Arm B's AI share: 14 AI
+- **Arm C's AI stage: 2 epochs** over 2.9M AI positions, early-stopped on 4 held-out AI shards (about 80K
+  positions), then 4 epochs on elite + strong with the usual human validation set. Early-stopping the AI stage on
+  human games kept its least-trained checkpoint: after 2,000 steps the AI-trained model's loss on human moves was
+  10.5 (it is very sure of moves humans do not make), so the AI stage would have been cut to nothing. Arm B's AI share: 14 AI
   shards (about 280K positions, 15% of its data).
 - **The PPO round is much shorter** than 300 updates x 65,536 decisions (that is about 20M decisions an arm); every
   arm gets the same smaller budget, recorded in results/.

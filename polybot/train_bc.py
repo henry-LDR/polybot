@@ -118,9 +118,12 @@ def main(argv=None):
 
     t0, done = time.time(), False
     run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
+    timing = {"data": 0.0, "step": 0.0, "eval": 0.0}
     while state["epoch"] < args.max_epochs and not done:
         for b in shards.iterate(train_paths, args.batch, seed=args.seed + state["epoch"], pin=device.type == "cuda",
                                 workers=args.loader_workers):
+            t_got = time.time()
+            timing["data"] += t_got - timing.pop("t_ready", t_got)
             b = b.to(device)
             with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
                 logits, value = forward(model, b, args.rating_conditioned)
@@ -137,9 +140,17 @@ def main(argv=None):
                 run[k] += x.detach().float()  # summed on the GPU: no sync per step
             run["n"] += 1
             if state["step"] % args.eval_every == 0 or state["step"] == args.max_steps:
+                torch.cuda.synchronize() if device.type == "cuda" else None
+                timing["step"] += time.time() - t_got
+                t_eval = time.time()
                 m = evaluate(model, val_quick, args, device, dtype)
+                timing["eval"] += time.time() - t_eval
                 rec = {"step": state["step"], "epoch": state["epoch"], "secs": round(time.time() - t0, 1)}
                 rec |= {f"train_{k}": float(run[k]) / max(run["n"], 1) for k in ("policy_nll", "value_bce", "acc")} | m
+                rec |= {"ms_data_per_step": round(1000 * timing["data"] / max(run["n"], 1), 1),
+                        "ms_compute_per_step": round(1000 * timing["step"] / max(run["n"], 1), 1),
+                        "eval_secs": round(timing["eval"], 1)}
+                timing = {"data": 0.0, "step": 0.0, "eval": 0.0}
                 run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
                 if m["val_policy_nll"] < state["best"]:
                     state["best"], state["bad_evals"] = m["val_policy_nll"], 0
@@ -152,6 +163,9 @@ def main(argv=None):
                 if state["bad_evals"] >= args.patience or state["step"] == args.max_steps:
                     done = True
                     break
+            else:
+                timing["step"] += time.time() - t_got
+            timing["t_ready"] = time.time()
         else:
             state["epoch"] += 1
     save(last_path)

@@ -48,7 +48,9 @@ def test_bc_learns_synthetic_expert():
         chance_acc, chance_nll = make_shard(f"{d}/val/v0.npz", 300, rng)
         train_bc.main(["--train", f"{d}/train/*.npz", "--val", f"{d}/val/*.npz", "--out", f"{d}/run",
                        "--channels", "32", "--blocks", "2", "--batch", "64", "--lr", "2e-3", "--eval-every", "25",
-                       "--max-steps", "600", "--max-epochs", "100", "--patience", "3", "--rating-conditioned"])
+                       "--max-steps", "600", "--max-epochs", "100", "--patience", "3", "--rating-conditioned",
+                       # the thread loader keeps the batch order fixed; tests/test_loader.py checks the worker loader
+                       "--loader-workers", "0"])
         recs = [json.loads(l) for l in open(f"{d}/run/metrics.jsonl")]
         recs = [r for r in recs if not r.get("final")]
         assert os.path.exists(f"{d}/run/ckpt_best.pt")
