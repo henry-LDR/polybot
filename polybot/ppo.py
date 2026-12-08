@@ -160,7 +160,10 @@ def gae(ro: Rollout, result, lam: float):
 
 
 def update(model, opt, scaler, ro: Rollout, adv, ret, args, device, dtype, rating) -> dict:
-    model.train()
+    # Batch norm stays in eval mode (running statistics, not updated): the games were played in eval mode, so the
+    # policy being updated must be the one that played, and the clone's log-probs were computed the same way.
+    # In train mode the first minibatch's ratios were already far from 1 (39% clipped) before any step.
+    model.eval()
     n = len(ro.pick)
     counts = np.array([len(r) for r in ro.rows])
     offsets = np.concatenate([[0], np.cumsum(counts)])
@@ -215,7 +218,6 @@ def update(model, opt, scaler, ro: Rollout, adv, ret, args, device, dtype, ratin
                 stats["clipfrac"] += ((ratio - 1).abs() > args.clip).float().mean().item()
                 stats["approx_kl"] += (old - new).mean().item()
                 stats["n"] += 1
-    model.eval()
     k = max(stats.pop("n"), 1)
     return {key: round(val / k, 4) for key, val in stats.items()}
 
