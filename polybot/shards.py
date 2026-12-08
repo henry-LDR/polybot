@@ -76,6 +76,8 @@ class Batch:
     def pin(self) -> "Batch":
         return Batch(*(getattr(self, f).pin_memory() for f in self.FIELDS))
 
+    pin_memory = pin  # what DataLoader(pin_memory=True) calls
+
     def __len__(self) -> int:
         return self.tiles.shape[0]
 
@@ -156,10 +158,35 @@ def merge_batches(parts: list[Batch]) -> Batch:
                  outcome=cat("outcome"))
 
 
+class _ShardStream(torch.utils.data.IterableDataset):
+    """Shard groups dealt out to DataLoader worker processes; each worker shuffles within its own groups."""
+
+    def __init__(self, paths, batch_size, shuffle, shards_at_once, seed):
+        super().__init__()
+        self.paths, self.batch_size, self.shuffle, self.k, self.seed = paths, batch_size, shuffle, shards_at_once, seed
+
+    def __iter__(self):
+        info = torch.utils.data.get_worker_info()
+        wid, nw = (info.id, info.num_workers) if info else (0, 1)
+        paths = list(self.paths)
+        if self.shuffle:
+            random.Random(self.seed).shuffle(paths)
+        groups = [paths[i:i + self.k] for i in range(0, len(paths), self.k)]
+        mine = [p for g in groups[wid::nw] for p in g]
+        yield from _batches(mine, self.batch_size, False if not self.shuffle else True, self.k, self.seed * 1000 + wid)
+
+
 def iterate(pattern: str | list[str], batch_size: int, shuffle: bool = True, shards_at_once: int = 4, seed: int = 0,
-            prefetch: int = 6, pin: bool = False) -> Iterator[Batch]:
-    """One pass over the shards matching `pattern`, as batches, built by a background thread."""
+            prefetch: int = 6, pin: bool = False, workers: int = 0) -> Iterator[Batch]:
+    """One pass over the shards matching `pattern`, as batches, built by a background thread or, with `workers`,
+    by that many worker processes (the GIL then never slows the training loop)."""
     paths = expand(pattern)
+    if workers > 0:
+        dl = torch.utils.data.DataLoader(_ShardStream(paths, batch_size, shuffle, shards_at_once, seed),
+                                         batch_size=None, num_workers=workers, pin_memory=pin,
+                                         prefetch_factor=max(2, prefetch // workers))
+        yield from dl
+        return
     q: queue.Queue = queue.Queue(maxsize=prefetch)
     done = object()
     err: list[BaseException] = []

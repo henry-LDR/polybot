@@ -77,6 +77,7 @@ def main(argv=None):
     ap.add_argument("--max-steps", type=int, default=0, help="0 = no limit")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
+    ap.add_argument("--loader-workers", type=int, default=2, help="data-loading processes (0: a thread)")
     ap.add_argument("--eval-only", action="store_true", help="evaluate --init on all of --val and exit")
     ap.add_argument("--val-shards", type=int, default=6, help="validation shards used at each evaluation (all at the end)")
     args = ap.parse_args(argv)
@@ -118,7 +119,8 @@ def main(argv=None):
     t0, done = time.time(), False
     run = {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
     while state["epoch"] < args.max_epochs and not done:
-        for b in shards.iterate(train_paths, args.batch, seed=args.seed + state["epoch"], pin=device.type == "cuda"):
+        for b in shards.iterate(train_paths, args.batch, seed=args.seed + state["epoch"], pin=device.type == "cuda",
+                                workers=args.loader_workers):
             b = b.to(device)
             with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
                 logits, value = forward(model, b, args.rating_conditioned)
