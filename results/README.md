@@ -71,3 +71,25 @@ Openings in the games against the built-in AI (means per game that reached the t
 | C | 0.506 | 194-189-17 |
 | D | 0.424 | 164-225-11 |
 
+## Longer PPO run from arm C
+
+20 updates, 1,464,124 learner positions, 5.5 hours; against the pool 689-547 of 1280 (wins-losses of games).
+
+| Pairing | score of the first | W-L-D |
+|---|---|---|
+| C+ppo20 vs C | 0.522 | 200-182-18 |
+| C+ppo20 vs C+ppo | 0.501 | 196-195-9 |
+| C vs C+ppo | 0.494 | 189-194-17 |
+| C+ppo20 vs crazy | 0.784 | 312-85-3 |
+| C vs crazy | 0.723 | 286-108-6 |
+| C+ppo vs crazy | 0.752 | 299-97-4 |
+
+Openings in the games against the built-in AI (means per game that reached the turn):
+
+| Side | income, turn 8 | tiles explored, turn 6 | cities, turn 10 | city levels, turn 10 | units, turn 10 | most common units, turn 10 |
+|---|---|---|---|---|---|---|
+| C (vs crazy) | 9.28 | 70.01 | 3.71 | 8.89 | 6.64 | warrior 2.6, rider 1.1, transportship 0.7 |
+| C+ppo (vs crazy) | 9.45 | 63.75 | 3.72 | 9.05 | 7.28 | warrior 3.1, rider 1.3, transportship 0.8 |
+| C+ppo20 (vs crazy) | 8.3 | 70.54 | 3.9 | 8.37 | 8.3 | warrior 4.0, rider 1.1, transportship 0.9 |
+| built-in crazy (mean over its games) | 10.93 | 72.14 | 3.37 | 7.34 | 7.62 |  |
+

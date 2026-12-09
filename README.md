@@ -1,7 +1,7 @@
 # polybot
 
 A reinforcement-learning bot for The Battle of Polytopia: imitation of strong human play, then PPO self-play.
-The first experiment is a bake-off of four starting models; see [docs/plan.md](docs/plan.md). Arm C (built-in AI games first, then elite and strong human games) won it; the tables are in [results/README.md](results/README.md).
+The first experiment is a bake-off of four starting models; see [docs/plan.md](docs/plan.md). Arm C (built-in AI games first, then elite and strong human games) won it; the tables are in [results/README.md](results/README.md). A 20-update PPO run from C is the strongest model so far: it wins 78% of games against the built-in Crazy AI, against 72% for the clone it started from.
 
 Unofficial fan project, not affiliated with Midjiwan AB.
 

@@ -49,6 +49,13 @@ Full tables: [results/README.md](../results/README.md). One standard error on a 
   units at turn 10 (5.5-7.3 against 7.7), but more city levels (8.1-9.4 against 7.4); the clones still win 63-75%.
 - Arm C's AI stage alone predicts the built-in AI's moves well (0.731) and human moves badly (0.187, policy loss
   18.3: confident in moves humans do not make); the human fine-tune recovers within a few thousand steps.
+- **A 20-update PPO run from C (5.5 hours) beats the built-in AI more often, but not its own clone.** Against
+  Crazy it scored 0.784 (312-85-3) on the same 200 seeds where the clone scored 0.723 and the 4-update model
+  0.752: about two standard errors above the clone. Head to head it scored 0.522 against C and 0.501 against C+ppo,
+  within one standard error. Its openings are more military: 8.3 units at turn 10 (4.0 warriors) against the
+  clone's 6.6 (2.6), with less income at turn 8 (8.3 stars against 9.3) and fewer city levels (8.4 against 8.9).
+  KL to the clone rose steadily to 0.17; against the pool it went 689-547 over 1,280 games. It is the strongest
+  model so far (runs/C_ppo_long/ckpt_final.pt).
 
 ## Pipeline status
 
@@ -61,7 +68,7 @@ Full tables: [results/README.md](../results/README.md). One standard error on a 
 | Encoding (`polybot/encoding.py`): 243 tile planes, 107 globals, computed on the GPU from raw views | done |
 | Imitation runs A-D | done (results/README.md) |
 | Arena (`polybot/arena.py`): round-robin and vs built-in AI, plus opening numbers per side (income at turn 8, tiles explored at turn 6, cities, city levels and units by type at turn 10) read from the same games | done: raw clones, after PPO, and each PPO model against its clone |
-| PPO round (`polybot/ppo.py`: self-play + pool, KL anchor to the clone, both seats). Batch norm stays in eval mode during the update: in train mode the policy being updated was not the one that played (39% of samples clipped before the first step) | done: 4 updates per arm; a 20-update run from arm C is in runs/C_ppo_long |
+| PPO round (`polybot/ppo.py`: self-play + pool, KL anchor to the clone, both seats). Batch norm stays in eval mode during the update: in train mode the policy being updated was not the one that played (39% of samples clipped before the first step) | done: 4 updates per arm, and 20 updates from arm C (runs/C_ppo_long, results/long_ppo.json) |
 
 ### Changes from the original settings, and why
 
