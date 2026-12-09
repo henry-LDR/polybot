@@ -55,7 +55,9 @@ Full tables: [results/README.md](../results/README.md). One standard error on a 
   within one standard error. Its openings are more military: 8.3 units at turn 10 (4.0 warriors) against the
   clone's 6.6 (2.6), with less income at turn 8 (8.3 stars against 9.3) and fewer city levels (8.4 against 8.9).
   KL to the clone rose steadily to 0.17; against the pool it went 689-547 over 1,280 games. It is the strongest
-  model so far (runs/C_ppo_long/ckpt_final.pt).
+  model so far (runs/C_ppo_long/ckpt_final.pt; `polybot-C-ppo20.pt` in the
+  [models-2026-12-08 release](https://github.com/henry-LDR/polybot/releases/tag/models-2026-12-08), with the other
+  eight models).
 
 ## Pipeline status
 
