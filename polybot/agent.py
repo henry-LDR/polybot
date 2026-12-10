@@ -1,4 +1,4 @@
-"""A trained network as a player: picks moves for many games of an `engine_fast.Batch` at once."""
+"""A trained network as a player: picks moves for many games at once (the Rust pool or an `engine_fast.Batch`)."""
 from __future__ import annotations
 
 import numpy as np
@@ -9,6 +9,13 @@ from polybot.model import ModelConfig, PolicyValueNet, segment_log_softmax
 from polybot.shards import RATING_MEAN, RATING_SCALE
 
 RESIGN = 35
+
+
+def amp_dtype(device):
+    """Mixed precision for playing: bf16 where the GPU does it natively (compute capability 8.0+), else fp16 (a T4)."""
+    if device.type != "cuda":
+        return None
+    return torch.bfloat16 if torch.cuda.get_device_capability(device) >= (8, 0) else torch.float16
 
 
 def load_model(path: str, device) -> tuple[PolicyValueNet, dict]:
@@ -41,15 +48,19 @@ def raw_batch(views, offsets, rows, slots: np.ndarray, device):
 class Agent:
     """Greedy (temperature 0) or sampled play from a checkpoint; Resign is never chosen."""
 
-    def __init__(self, path: str, device, temperature: float = 0.0, rating: float = 2000.0, name: str | None = None):
-        self.model, ck = load_model(path, device)
+    def __init__(self, path: str | None, device, temperature: float = 0.0, rating: float = 2000.0,
+                 name: str | None = None, model: PolicyValueNet | None = None, rating_conditioned: bool = False):
+        """From a checkpoint `path`, or (path None) from a network in memory, which then plays as it is now."""
+        if model is None:
+            model, ck = load_model(path, device)
+            rating_conditioned = bool(ck["args"].get("rating_conditioned", False))
+        self.model = model
         self.name = name or path
         self.device = device
         self.temperature = temperature
-        self.rating_conditioned = bool(ck["args"].get("rating_conditioned", False))
+        self.rating_conditioned = rating_conditioned
         self.rating = (rating - RATING_MEAN) / RATING_SCALE
-        self.dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.get_device_capability(device) >= (8, 0) \
-            else torch.float16 if device.type == "cuda" else None
+        self.dtype = amp_dtype(device)
 
     @torch.no_grad()
     def act(self, views, offsets, rows, slots: np.ndarray, rng: np.random.Generator | None = None):

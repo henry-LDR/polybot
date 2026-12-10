@@ -1,0 +1,128 @@
+"""Training batches straight from games (polybot_core.Stream): recorded human games are replayed from their save files
+and built-in-AI games are played from seeds, on Rust worker threads. No positions are stored on disk.
+
+    from polybot import data
+    games = data.human_games("es_train", "/content/work/polytopia-matches/games")
+    for batch in data.iterate(human=games, batch_size=256, seed=0):   # polybot.shards.Batch
+        ...
+
+Groups of human games, chosen as the old exporter (polybot/export_human.py) chose them:
+- es_train:   elite + strong games, training players
+- rest_train: middle, low and unknown-skill games, training players
+- es_val:     elite + strong games of the held-out players (validation)
+Only Might games on 14 x 14 maps.
+"""
+from __future__ import annotations
+
+import csv
+import os
+import queue
+import random
+import threading
+from typing import Iterator
+
+import numpy as np
+import torch
+
+from polybot.shards import RATING_MEAN, RATING_SCALE, Batch
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GROUPS = {
+    "es_train": ({"elite", "strong"}, "train"),
+    "rest_train": ({"middle", "low", "unknown skill"}, "train"),
+    "es_val": ({"elite", "strong"}, "val"),
+}
+TRIBES = list(range(2, 18))
+MAPS = [1, 2, 3, 4, 5, 6]
+AI_GAME_BASE = 1_000_000
+
+
+def human_games(group: str, games_dir: str, side: int = 14, labels: str | None = None) -> list[tuple]:
+    """`(save path, rating of seat 1, rating of seat 2, game number)` for every game of `group`, in label order."""
+    labels = labels or os.path.join(HERE, "data/labels")
+    ratings = {r["game_id"]: (float(r["rating_p1"]), float(r["rating_p2"]))
+               for r in csv.DictReader(open(os.path.join(labels, "mover_ratings.csv")))}
+    split = {r["game_id"]: r["split"] for r in csv.DictReader(open(os.path.join(labels, "splits.csv")))}
+    tiers, want = GROUPS[group]
+    out = []
+    for i, r in enumerate(csv.DictReader(open(os.path.join(labels, "game_skill_tiers.csv")))):
+        gid = r["game_id"]
+        if r["tier"] in tiers and split.get(gid) == want and r["map_w"] == str(side) and r["mode"] == "4":
+            g = os.path.join(games_dir, gid[:2], gid)
+            r1, r2 = ratings.get(gid, (1500.0, 1500.0))
+            out.append((f"{g}/init.bin+{g}/cur.bin", r1, r2, i))
+    return out
+
+
+def ai_games(n: int, seed: int = 0, difficulties=("hard", "crazy")) -> list[tuple]:
+    """`n` built-in-AI games `(seed, tribes, map, difficulty, game number)`: Might, two seats at the same difficulty,
+    tribes and map drawn per game. Seeds start at 10,000,000 + 1,000,000 x `seed` (as polybot/gen_ai.py)."""
+    rng = random.Random(f"ai-games-{seed}")
+    base = 10_000_000 + 1_000_000 * seed
+    return [(base + k, rng.sample(TRIBES, 2), rng.choice(MAPS), rng.choice(list(difficulties)),
+             AI_GAME_BASE + 1_000_000 * seed + k) for k in range(n)]
+
+
+def to_batch(parts) -> Batch:
+    tiles, scalars, players, tech, rating, moves, move_pos, target, outcome, _game = parts
+    t = torch.from_numpy
+    return Batch(tiles=t(tiles), scalars=t(scalars), players=t(players), tech=t(tech),
+                 rating=t((rating - RATING_MEAN) / RATING_SCALE), moves=t(moves), move_pos=t(move_pos),
+                 target_flat=t(target), outcome=t(outcome))
+
+
+def iterate(human=(), ai=(), batch_size: int = 256, shuffle: bool = True, seed: int = 0, buffer: int = 32768,
+            workers: int = 0, prefetch: int = 4, pin: bool = False, side: int = 14, drop_last: bool | None = None,
+            stats: dict | None = None) -> Iterator[Batch]:
+    """One pass over the games as batches, made by a background thread (the Rust side releases the GIL, so the
+    training loop keeps running). `stats`, if given, is filled with the stream's counts at the end."""
+    import polybot_core as core
+
+    stream = core.Stream(human=list(human), ai=list(ai), side=side, buffer=buffer, shuffle=shuffle, seed=seed,
+                         workers=workers)
+    drop_last = shuffle if drop_last is None else drop_last
+    q: queue.Queue = queue.Queue(maxsize=prefetch)
+    done = object()
+    err: list[BaseException] = []
+
+    def work():
+        try:
+            while True:
+                parts = stream.batch(batch_size)
+                if parts is None:
+                    break
+                if drop_last and len(parts[0]) < batch_size // 2:
+                    break
+                b = to_batch(parts)
+                q.put(b.pin() if pin else b)
+        except BaseException as e:  # surfaced in the consumer
+            err.append(e)
+        finally:
+            q.put(done)
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    while True:
+        item = q.get()
+        if item is done:
+            break
+        yield item
+    th.join()
+    if stats is not None:
+        stats.update(stream.counts())
+    if err:
+        raise err[0]
+
+
+def positions(human=(), ai=(), side: int = 14, workers: int = 0) -> dict:
+    """Every position of the given games, in order, as numpy arrays (for tests and small evaluations)."""
+    import polybot_core as core
+
+    s = core.Stream(human=list(human), ai=list(ai), side=side, buffer=1 << 30, shuffle=False, workers=workers)
+    parts = s.batch(1 << 30)
+    keys = ("tiles", "scalars", "players", "tech", "rating", "moves", "move_pos", "target_flat", "outcome", "game")
+    return {k: v for k, v in zip(keys, parts)} if parts is not None else {}
+
+
+def batch_offsets(move_pos: np.ndarray, n: int) -> np.ndarray:
+    return np.concatenate([[0], np.cumsum(np.bincount(move_pos, minlength=n))]).astype(np.int64)

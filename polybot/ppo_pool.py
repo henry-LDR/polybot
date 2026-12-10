@@ -1,0 +1,361 @@
+"""PPO for several networks at once on the Rust pool, with a benchmark against the built-in Crazy AI as it goes.
+
+    python -m polybot.ppo_pool --nets original,deeper,attention --init runs/cmp/human --out runs/cmp/ppo --updates 30
+
+The same method as polybot/ppo.py (which drove `engine_fast.Batch` from Python), now with every game of every
+network in one pool, so Rust plays the games and Python only runs the networks. Each update, every network plays
+`--games` complete games (Might, 14 x 14, tribes and map drawn per game):
+- half self-play (both seats are training data);
+- half against a frozen opponent from its own pool (its clone at the start, then a snapshot every
+  `--snapshot-every` updates); only its own seat is training data.
+Learners sample their moves (temperature 1). Reward: 1 for a win, 0 for a loss, 0.5 when the game reaches
+`--max-turns` or the action limit; gamma 1, GAE lambda per seat, the value head as P(win). Loss: clipped PPO, BCE of
+the value against the lambda-return, an entropy bonus, and KL(learner || clone) over each position's legal moves.
+Batch norm stays in eval mode (the policy being updated must be the one that played). Resign is never played.
+
+Writes to --out/<name>/: metrics.jsonl (one line per update; `vs_crazy` every `--bench-every` updates),
+ckpt_last.pt (every update: model, optimiser and progress, to resume), snap_NNN.pt, ckpt_final.pt; --out/progress.json
+and --out/DONE. Run the same command again after an interruption and it resumes after the last finished update.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from polybot import bench
+from polybot.agent import RESIGN, Agent, amp_dtype, load_model, raw_batch
+from polybot.encoding import encode
+from polybot.imitate import atomic_save, write_json
+from polybot.model import segment_log_softmax
+
+MAPS = [1, 2, 3, 4, 5, 6]
+TRIBES = list(range(2, 18))
+
+
+def seg_sum(x, pos, n):
+    return torch.zeros(n, device=x.device, dtype=x.dtype).index_add(0, pos, x)
+
+
+@torch.no_grad()
+def policy(model, views, offsets, rows, device, dtype, sample: bool):
+    """For every position of `views`: (pick, log-prob of the pick, value) when `sample`, else the log-probs of every
+    row (flat, in `rows` order)."""
+    n = len(views[0])
+    idx = np.arange(n)
+    tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(views, offsets, rows, idx, device)
+    with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
+        x, g = encode(tiles, scalars, players, tech)
+        logits, value = model(x, g, moves, move_pos)
+    logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
+    logp = segment_log_softmax(logits, move_pos, n)
+    if not sample:
+        return logp.cpu().numpy().astype(np.float32)
+    score = logp - torch.log(-torch.log(torch.rand_like(logp).clamp(1e-9, 1 - 1e-9)))
+    best = torch.full((n,), float("-inf"), device=device).scatter_reduce(0, move_pos, score, reduce="amax",
+                                                                          include_self=True)
+    ar = torch.arange(len(score), device=device)
+    hit = score >= best[move_pos]
+    first = torch.full((n,), len(score), device=device, dtype=torch.long).scatter_reduce(
+        0, move_pos[hit], ar[hit], reduce="amin", include_self=True)
+    return (first.cpu().numpy() - flat_start).astype(np.int64), logp[first].cpu().numpy(), \
+        torch.sigmoid(value.float()).cpu().numpy()
+
+
+class Chunks:
+    """A learner's positions from one round, kept as the arrays the pool gave (joined once at the end)."""
+
+    def __init__(self):
+        self.parts: list[dict] = []
+
+    def add(self, **kw):
+        self.parts.append(kw)
+
+    def join(self) -> dict:
+        p = self.parts
+        out = {k: np.concatenate([x[k] for x in p]) for k in ("tiles", "scalars", "players", "tech", "rows", "clone",
+                                                               "pick", "logp", "value", "game", "seat")}
+        counts = np.concatenate([np.diff(x["offsets"]) for x in p])
+        out["offsets"] = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+        out["order"] = np.arange(len(out["pick"]))
+        return out
+
+
+class Learner:
+    def __init__(self, name: str, args, device, dtype):
+        self.name, self.device, self.dtype = name, device, dtype
+        self.dir = os.path.join(args.out, name)
+        os.makedirs(self.dir, exist_ok=True)
+        init = os.path.join(args.init, name, f"ckpt_{args.init_which}.pt")
+        self.model, ck = load_model(init, device)
+        self.clone, _ = load_model(init, device)
+        self.config = ck["config"]
+        self.ck_args = dict(ck.get("args", {})) | {"ppo": vars(args)}
+        self.opt = torch.optim.AdamW(self.model.parameters(), lr=args.lr, weight_decay=0.0)
+        self.scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16)
+        self.state = {"update": 0, "snapshots": [], "secs": 0.0}
+        last = os.path.join(self.dir, "ckpt_last.pt")
+        if os.path.exists(last):
+            ck = torch.load(last, map_location=device, weights_only=False)
+            self.model.load_state_dict(ck["model"])
+            self.opt.load_state_dict(ck["opt"])
+            self.scaler.load_state_dict(ck["scaler"])
+            self.state = ck["state"]
+        self.opponents = [Agent(init, device, temperature=1.0, name="clone")]
+        for path in self.state["snapshots"]:
+            self.opponents.append(Agent(os.path.join(self.dir, path), device, temperature=1.0, name=path))
+        self.log = open(os.path.join(self.dir, "metrics.jsonl"), "a")
+        self.model.eval()
+
+    def save(self, which: str):
+        atomic_save({"model": self.model.state_dict(), "opt": self.opt.state_dict(), "scaler": self.scaler.state_dict(),
+                     "state": self.state, "config": self.config, "args": self.ck_args},
+                    os.path.join(self.dir, f"{which}.pt"))
+
+
+def play_round(learners, args, device, rng: random.Random, seed_base: int):
+    """Every learner plays its games; returns per learner (positions, results by (game, seat), game summaries)."""
+    nets: list = []  # pool network id -> ("L", k) or ("O", k, j)
+    lid = {}
+    for k, l in enumerate(learners):
+        lid[k] = len(nets)
+        nets.append(("L", k))
+    games, owner = [], []
+    for k, l in enumerate(learners):
+        for i in range(args.games):
+            tribes, mp = rng.sample(TRIBES, 2), rng.choice(MAPS)
+            if i % 2 == 0:
+                seats = [f"net:{lid[k]}", f"net:{lid[k]}"]
+                tag = ("self",)
+            else:
+                j = rng.randrange(len(l.opponents))
+                if ("O", k, j) not in nets:
+                    nets.append(("O", k, j))
+                oid = nets.index(("O", k, j))
+                me = 1 if rng.random() < 0.5 else 2
+                seats = [f"net:{lid[k]}", f"net:{oid}"] if me == 1 else [f"net:{oid}", f"net:{lid[k]}"]
+                tag = ("pool", me, l.opponents[j].name)
+            games.append((seed_base + len(games), tribes, mp, seats))
+            owner.append((k, tag))
+    import polybot_core as core
+
+    pool = core.Pool(games, slots=len(games), max_turns=args.max_turns, action_limit=args.action_limit,
+                     workers=args.workers)
+    chunks = [Chunks() for _ in learners]
+    finished = list(pool.finished())
+    while pool.pending() > 0:
+        waiting = pool.waiting()
+        if not waiting:
+            raise RuntimeError("games are pending but no network has a position waiting")
+        for net in waiting:
+            ids, tiles, scalars, players, tech, offsets, rows = pool.observe(net)
+            if len(ids) == 0:
+                continue
+            views = (tiles, scalars, players, tech)
+            kind = nets[net]
+            if kind[0] == "L":
+                l = learners[kind[1]]
+                pick, logp, value = policy(l.model, views, offsets, rows, device, l.dtype, sample=True)
+                clone = policy(l.clone, views, offsets, rows, device, l.dtype, sample=False)
+                chunks[kind[1]].add(tiles=tiles, scalars=scalars, players=players.astype(np.int32), tech=tech,
+                                    rows=rows, offsets=offsets, clone=clone, pick=pick, logp=logp, value=value,
+                                    game=np.array(pool.games_of(ids.tolist()), np.int64),
+                                    seat=scalars[:, 0].astype(np.int64))
+            else:
+                opp = learners[kind[1]].opponents[kind[2]]
+                pick, _ = opp.act(views, offsets, rows, np.arange(len(ids)))
+            pool.act(ids.tolist(), pick.tolist())
+        finished.extend(pool.finished())
+    by_game = {g["game"]: g for g in finished}
+    out = []
+    for k, l in enumerate(learners):
+        result, summary = {}, []
+        for gi, (owner_k, tag) in enumerate(owner):
+            if owner_k != k:
+                continue
+            g = by_game[gi]
+            for seat in (1, 2):
+                result[(gi, seat)] = 0.5 if g["winner"] == 0 else float(g["winner"] == seat)
+            summary.append({"tag": tag, "winner": g["winner"], "how": g["how"], "turns": g["turns"]})
+        out.append((chunks[k].join(), result, summary))
+    return out
+
+
+def gae(ro: dict, result: dict, lam: float):
+    """Advantages and lambda-returns per position along each (game, seat) trajectory; gamma 1, reward at the end."""
+    n = len(ro["pick"])
+    adv = np.zeros(n, np.float32)
+    ret = np.zeros(n, np.float32)
+    key = ro["game"] * 4 + ro["seat"]
+    order = np.lexsort((ro["order"], key))
+    value = ro["value"]
+    i = 0
+    while i < n:
+        j = i
+        while j < n and key[order[j]] == key[order[i]]:
+            j += 1
+        idx = order[i:j]
+        z = result[(int(ro["game"][idx[0]]), int(ro["seat"][idx[0]]))]
+        last = 0.0
+        for t in range(len(idx) - 1, -1, -1):
+            v_next = z if t == len(idx) - 1 else value[idx[t + 1]]
+            last = (v_next - value[idx[t]]) + lam * last
+            adv[idx[t]] = last
+            ret[idx[t]] = last + value[idx[t]]
+        i = j
+    return adv, np.clip(ret, 0.0, 1.0)
+
+
+def update(l: Learner, ro: dict, adv, ret, args) -> dict:
+    model, device = l.model, l.device
+    model.eval()
+    n = len(ro["pick"])
+    views = (ro["tiles"], ro["scalars"], ro["players"], ro["tech"])
+    stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl_clone": 0.0, "clipfrac": 0.0, "approx_kl": 0.0, "n": 0}
+    adv_t = (adv - adv.mean()) / (adv.std() + 1e-8)
+    for _ in range(args.epochs):
+        perm = np.random.permutation(n)
+        for k in range(0, n, args.minibatch):
+            idx = np.sort(perm[k:k + args.minibatch])
+            if len(idx) < args.minibatch // 4:
+                continue
+            t, s, p, te, moves, move_pos, c, flat_start = raw_batch(views, ro["offsets"], ro["rows"], idx, device)
+            move_rows = np.repeat(ro["offsets"][idx] - flat_start, c) + np.arange(int(c.sum()))
+            clone_lp = torch.from_numpy(ro["clone"][move_rows]).to(device).clamp(min=-1e4)
+            m = len(idx)
+            with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
+                x, g = encode(t, s, p, te)
+                logits, value = model(x, g, moves, move_pos)
+            logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
+            logp = segment_log_softmax(logits, move_pos, m)
+            new = logp[torch.from_numpy(flat_start + ro["pick"][idx]).to(device)]
+            old = torch.from_numpy(ro["logp"][idx]).to(device)
+            a = torch.from_numpy(adv_t[idx]).to(device)
+            ratio = torch.exp(new - old)
+            pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
+            prob = logp.exp()
+            finite = torch.isfinite(logp)
+            ent = -seg_sum(torch.where(finite, prob * logp, torch.zeros_like(logp)), move_pos, m).mean()
+            kl = seg_sum(torch.where(finite & torch.isfinite(clone_lp), prob * (logp - clone_lp),
+                                     torch.zeros_like(logp)), move_pos, m).mean()
+            v = F.binary_cross_entropy_with_logits(value.float(), torch.from_numpy(ret[idx]).to(device))
+            loss = pg + args.value_coef * v - args.ent_coef * ent + args.kl_coef * kl
+            l.opt.zero_grad(set_to_none=True)
+            l.scaler.scale(loss).backward()
+            l.scaler.unscale_(l.opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            l.scaler.step(l.opt)
+            l.scaler.update()
+            with torch.no_grad():
+                stats["pg"] += pg.item(); stats["v"] += v.item(); stats["ent"] += ent.item()
+                stats["kl_clone"] += kl.item()
+                stats["clipfrac"] += ((ratio - 1).abs() > args.clip).float().mean().item()
+                stats["approx_kl"] += (old - new).mean().item()
+                stats["n"] += 1
+    k = max(stats.pop("n"), 1)
+    return {key: round(val / k, 4) for key, val in stats.items()}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--nets", default="original,deeper,attention")
+    ap.add_argument("--init", required=True, help="the imitation stage's --out (one folder per network)")
+    ap.add_argument("--init-which", default="best", choices=["best", "last"])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--updates", type=int, default=30)
+    ap.add_argument("--games", type=int, default=64, help="games per network per update (half self-play)")
+    ap.add_argument("--lr", type=float, default=3e-5)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--minibatch", type=int, default=256)
+    ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--lam", type=float, default=0.95)
+    ap.add_argument("--value-coef", type=float, default=0.5)
+    ap.add_argument("--ent-coef", type=float, default=0.005)
+    ap.add_argument("--kl-coef", type=float, default=0.02)
+    ap.add_argument("--snapshot-every", type=int, default=10)
+    ap.add_argument("--max-turns", type=int, default=50)
+    ap.add_argument("--action-limit", type=int, default=3000)
+    ap.add_argument("--bench-every", type=int, default=5, help="updates between benchmarks against Crazy")
+    ap.add_argument("--bench-seeds", type=int, default=24)
+    ap.add_argument("--final-bench-seeds", type=int, default=100)
+    ap.add_argument("--workers", type=int, default=0, help="Rust threads (0: every core)")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cudnn.benchmark = True
+    dtype = amp_dtype(device)
+    os.makedirs(args.out, exist_ok=True)
+    learners = [Learner(name, args, device, dtype) for name in args.nets.split(",")]
+    progress_path = os.path.join(args.out, "progress.json")
+    progress = json.load(open(progress_path)) if os.path.exists(progress_path) else {}
+    start = min(l.state["update"] for l in learners)
+    if any(l.state["update"] != start for l in learners):
+        raise RuntimeError("networks are at different updates; resume each from its own last checkpoint")
+    print(json.dumps({"device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+                      "precision": str(dtype or "fp32"), "cpus": os.cpu_count(), "resume_from_update": start}),
+          flush=True)
+
+    def benchmark(seeds: int) -> dict:
+        agents = {l.name: Agent(None, device, model=l.model, name=l.name) for l in learners}
+        return bench.vs_ai(agents, seeds=seeds, workers=args.workers)
+
+    if start == 0 and args.bench_seeds > 0 and "start_bench" not in progress:
+        progress["start_bench"] = benchmark(args.bench_seeds)
+        print(json.dumps({"update": 0, "vs_crazy": progress["start_bench"]}), flush=True)
+        write_json(progress, progress_path)
+    for u in range(start + 1, args.updates + 1):
+        rng = random.Random(f"ppo-{args.seed}-{u}")
+        np.random.seed(args.seed * 100_000 + u)
+        torch.manual_seed(args.seed * 100_000 + u)
+        t1 = time.time()
+        rounds = play_round(learners, args, device, rng, seed_base=20_000_000 + 10_000 * u + 1_000_000 * args.seed)
+        t2 = time.time()
+        bm = benchmark(args.bench_seeds) if args.bench_every and u % args.bench_every == 0 else {}
+        t3 = time.time()
+        for l, (ro, result, summary) in zip(learners, rounds):
+            t_u = time.time()
+            adv, ret = gae(ro, result, args.lam)
+            st = update(l, ro, adv, ret, args)
+            vs = [g for g in summary if g["tag"][0] == "pool"]
+            won = sum(1 for g in vs if g["winner"] == g["tag"][1])
+            lost = sum(1 for g in vs if g["winner"] not in (0, g["tag"][1]))
+            l.state["update"] = u
+            l.state["secs"] += (t2 - t1) / len(learners) + (time.time() - t_u)
+            rec = {"update": u, "positions": len(ro["pick"]), "play_secs": round(t2 - t1, 1),
+                   "update_secs": round(time.time() - t_u, 1), "vs_pool_won": won, "vs_pool_lost": lost,
+                   "vs_pool_games": len(vs), "turn_limit": sum(g["how"] == "turn limit" for g in summary),
+                   "mean_turns": round(float(np.mean([g["turns"] for g in summary])), 1),
+                   "mean_return": round(float(np.mean(ret)), 3)} | st
+            if l.name in bm:
+                rec["vs_crazy"] = bm[l.name]
+                rec["bench_secs"] = round(t3 - t2, 1)
+            if u % args.snapshot_every == 0 and u < args.updates:
+                path = f"snap_{u:03d}"
+                l.save(path)
+                l.state["snapshots"].append(path + ".pt")
+                l.opponents.append(Agent(os.path.join(l.dir, path + ".pt"), device, temperature=1.0, name=path))
+            l.save("ckpt_last")
+            print(json.dumps(rec), file=l.log, flush=True)
+            print(json.dumps({"net": l.name} | rec), flush=True)
+            progress.setdefault("latest", {})[l.name] = rec
+        del rounds
+        progress["update"] = u
+        write_json(progress, progress_path)
+    for l in learners:
+        l.save("ckpt_final")
+    if args.final_bench_seeds > 0 and "final_bench" not in progress:
+        progress["final_bench"] = benchmark(args.final_bench_seeds)
+        print(json.dumps({"final": True, "vs_crazy": progress["final_bench"]}), flush=True)
+    write_json(progress, progress_path)
+    open(os.path.join(args.out, "DONE"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+if __name__ == "__main__":
+    main()

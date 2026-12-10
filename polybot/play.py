@@ -1,0 +1,38 @@
+"""Play games on the Rust pool (polybot_core.Pool): Rust plays the built-in AI and keeps every slot busy; Python only
+runs the networks, one batched forward pass per network per round.
+
+    from polybot.play import play
+    results = play(games, agents)   # games: [(seed, tribes, map, ["net:0", "ai:crazy"])], agents: [Agent, ...]
+"""
+from __future__ import annotations
+
+import time
+
+import numpy as np
+
+
+def play(games, agents, slots: int = 512, max_turns: int = 60, action_limit: int = 3000, workers: int = 0,
+         record: bool = False, side: int = 14, mode: int = 4, progress: float | None = None) -> list[dict]:
+    """Play `games` to the end with `agents[k]` as "net:k"; returns one dict per game, in the order of `games`."""
+    import polybot_core as core
+
+    pool = core.Pool(games, slots=slots, side=side, mode=mode, max_turns=max_turns, action_limit=action_limit,
+                     workers=workers, record=record)
+    out: list[dict] = list(pool.finished())
+    t0 = last = time.time()
+    while pool.pending() > 0:
+        nets = pool.waiting()
+        if not nets:
+            raise RuntimeError("games are pending but no network has a position waiting")
+        for k in nets:
+            ids, tiles, scalars, players, tech, offsets, rows = pool.observe(k)
+            if len(ids) == 0:
+                continue
+            pick, value = agents[k].act((tiles, scalars, players, tech), offsets, rows, np.arange(len(ids)))
+            pool.act(ids.tolist(), pick.tolist(), None, value.astype(np.float32).tolist() if record else None)
+        out.extend(pool.finished())
+        if progress and time.time() - last > progress:
+            last = time.time()
+            print(f"{len(out)}/{len(games)} games, {last - t0:.0f}s", flush=True)
+    out.sort(key=lambda g: g["game"])
+    return out

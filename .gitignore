@@ -5,3 +5,5 @@ shards/
 out/
 *.pt
 .ipynb_checkpoints/
+
+rust/target/

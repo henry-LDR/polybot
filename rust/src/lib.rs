@@ -1,0 +1,27 @@
+//! `polybot_core`: polybot's game-side work in Rust. Python keeps only the networks and their training.
+
+pub mod pool;
+pub mod replay;
+pub mod stats;
+pub mod view;
+
+use pyo3::prelude::*;
+
+#[pymodule]
+fn polybot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<pool::Pool>()?;
+    m.add_class::<replay::Stream>()?;
+    m.add("RULES", view::RULES)?;
+    m.add("TILE_PLANES", view::TILE_PLANES)?;
+    m.add("RESIGN", view::RESIGN)?;
+    m.add("SCORE_PARTS", stats::SCORE_PARTS.to_vec())?;
+    m.add("CHECKPOINTS", stats::CHECKPOINTS.to_vec())?;
+    m.add_function(wrap_pyfunction!(tech_width, m)?)?;
+    Ok(())
+}
+
+/// How many tech slots a view has.
+#[pyfunction]
+fn tech_width() -> usize {
+    view::tech_width()
+}

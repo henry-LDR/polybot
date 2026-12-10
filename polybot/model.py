@@ -5,7 +5,9 @@ Design (validated by polytopia-ai, see docs/plan.md):
   weights serves any board size;
 - policy: one logit per legal move, read from the trunk at the move's source and target tiles plus embeddings of the
   move's kind and option; softmax over the position's legal list only;
-- value: P(the player to move wins).
+- value: P(the player to move wins);
+- optional attention layers over the tiles (`attention` > 0): each one lets every tile look at every other tile, with
+  a learned bonus for each offset between two tiles, so the network can relate distant parts of the board.
 
 Moves arrive as a flat int tensor [M, 6] (kind, source tile, target tile, option, opponent, price; -1 = not used)
 with `move_pos` [M] saying which position in the batch each move belongs to.
@@ -30,6 +32,8 @@ class ModelConfig:
     kinds: int = 64  # vocabulary of move kinds
     options: int = 256  # vocabulary of the option field, clamped
     opponents: int = 16
+    attention: int = 0  # attention layers over the tiles, spread evenly between the residual blocks
+    heads: int = 4
 
 
 class GlobalPoolBias(nn.Module):
@@ -59,6 +63,57 @@ class ResBlock(nn.Module):
         return x + y
 
 
+class TileAttention(nn.Module):
+    """Pre-norm self-attention over the board's tiles plus a small MLP, both residual. A learned bias per head for
+    each (dy, dx) offset between two tiles stands in for position, so one set of weights serves any board up to
+    MAX_SIDE. The output projections start at zero: a new layer begins as the identity and leaves the CNN unchanged."""
+
+    MAX_SIDE = 32
+
+    def __init__(self, c: int, heads: int, mlp: int = 2):
+        super().__init__()
+        assert c % heads == 0
+        self.heads = heads
+        self.norm1, self.qkv, self.proj = nn.LayerNorm(c), nn.Linear(c, 3 * c), nn.Linear(c, c)
+        self.norm2 = nn.LayerNorm(c)
+        self.mlp = nn.Sequential(nn.Linear(c, mlp * c), nn.GELU(), nn.Linear(mlp * c, c))
+        self.rel = nn.Parameter(torch.zeros(heads, (2 * self.MAX_SIDE - 1) ** 2))
+        for lin in (self.proj, self.mlp[2]):
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
+        self._index: dict = {}
+
+    def rel_index(self, h: int, w: int, device) -> torch.Tensor:
+        key = (h, w, str(device))
+        if key not in self._index:
+            ys, xs = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+            ys, xs = ys.flatten(), xs.flatten()
+            span = 2 * self.MAX_SIDE - 1
+            dy = ys[:, None] - ys[None, :] + self.MAX_SIDE - 1
+            dx = xs[:, None] - xs[None, :] + self.MAX_SIDE - 1
+            self._index[key] = (dy * span + dx).to(device)
+        return self._index[key]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        n = h * w
+        t = x.flatten(2).transpose(1, 2)  # [B, N, C]
+        q, k, v = self.qkv(self.norm1(t)).view(b, n, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4)
+        bias = self.rel[:, self.rel_index(h, w, x.device)].to(q.dtype)  # [heads, N, N]
+        o = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.unsqueeze(0))
+        t = t + self.proj(o.transpose(1, 2).reshape(b, n, c))
+        t = t + self.mlp(self.norm2(t))
+        return t.transpose(1, 2).reshape(b, c, h, w)
+
+
+def attention_after(blocks: int, layers: int) -> list[int]:
+    """Indices of the residual blocks followed by an attention layer: evenly spaced, the last after the last block
+    (9 blocks, 3 layers: after blocks 3, 6 and 9)."""
+    if layers <= 0:
+        return []
+    return sorted({round(blocks * (i + 1) / layers) - 1 for i in range(layers)})
+
+
 class PolicyValueNet(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -67,6 +122,8 @@ class PolicyValueNet(nn.Module):
         self.stem = nn.Conv2d(cfg.tile_channels, c, 3, padding=1)
         self.global_in = nn.Linear(cfg.global_dim, c)
         self.blocks = nn.ModuleList(ResBlock(c, global_pool=(i % 2 == 1)) for i in range(cfg.blocks))
+        self.attn_after = attention_after(cfg.blocks, cfg.attention)
+        self.attn = nn.ModuleList(TileAttention(c, cfg.heads) for _ in self.attn_after)
         self.trunk_norm = nn.BatchNorm2d(c)
         # policy head
         self.kind_emb = nn.Embedding(cfg.kinds, c)
@@ -79,8 +136,11 @@ class PolicyValueNet(nn.Module):
 
     def trunk(self, tiles: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
         x = self.stem(tiles) + self.global_in(globals_)[:, :, None, None]
-        for b in self.blocks:
+        layer = {after: i for i, after in enumerate(self.attn_after)}
+        for i, b in enumerate(self.blocks):
             x = b(x)
+            if i in layer:
+                x = self.attn[layer[i]](x)
         return F.relu(self.trunk_norm(x))
 
     def forward(self, tiles, globals_, moves, move_pos):
