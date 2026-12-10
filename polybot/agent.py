@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from polybot.encoding import encode
+from polybot.encoding import features
 from polybot.model import ModelConfig, PolicyValueNet, segment_log_softmax
 from polybot.shards import RATING_MEAN, RATING_SCALE
 
@@ -28,8 +28,9 @@ def load_model(path: str, device) -> tuple[PolicyValueNet, dict]:
 
 
 def raw_batch(views, offsets, rows, slots: np.ndarray, device):
-    """The raw view tensors and the flat move list of `slots`, on `device`."""
-    tiles, scalars, players, tech = views
+    """The raw view tensors and the flat move list of `slots`, on `device` (`views` may carry the step-1 inputs as two
+    more arrays; see `raw_extras`)."""
+    tiles, scalars, players, tech = views[:4]
     starts, ends = offsets[slots], offsets[slots + 1]
     counts = ends - starts
     total = int(counts.sum())
@@ -43,6 +44,15 @@ def raw_batch(views, offsets, rows, slots: np.ndarray, device):
 
     return (t(tiles[slots]), t(scalars[slots]), t(players[slots], np.int32), t(tech[slots]),
             t(rows[move_rows], np.int64), t(move_pos, np.int64), counts, flat_start)
+
+
+def raw_extras(views, slots: np.ndarray, device):
+    """The step-1 inputs of `slots` on `device`, or (None, None) when `views` has none."""
+    if len(views) < 6:
+        return None, None
+    xg, xp = views[4], views[5]
+    return (torch.from_numpy(np.ascontiguousarray(xg[slots])).to(device, non_blocking=True),
+            torch.from_numpy(np.ascontiguousarray(xp[slots])).to(device, non_blocking=True))
 
 
 class Agent:
@@ -61,6 +71,7 @@ class Agent:
         self.rating_conditioned = rating_conditioned
         self.rating = (rating - RATING_MEAN) / RATING_SCALE
         self.dtype = amp_dtype(device)
+        self.extras = bool(getattr(model.cfg, "extras", False))  # needs the step-1 inputs (views of 6 arrays)
 
     @torch.no_grad()
     def act(self, views, offsets, rows, slots: np.ndarray, rng: np.random.Generator | None = None):
@@ -70,8 +81,11 @@ class Agent:
         tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(
             views, offsets, rows, slots, self.device)
         rating = torch.full((len(slots),), self.rating, device=self.device) if self.rating_conditioned else None
+        xg, xp = raw_extras(views, slots, self.device) if self.extras else (None, None)
+        if self.extras and xg is None:
+            raise ValueError(f"{self.name} needs the step-1 inputs: play it on a pool made with extras=True")
         with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
-            x, g = encode(tiles, scalars, players, tech, rating)
+            x, g = features(tiles, scalars, players, tech, rating, xg, xp)
             logits, value = self.model(x, g, moves, move_pos)
         logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
         n = len(slots)

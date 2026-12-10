@@ -67,14 +67,17 @@ class Batch:
     move_pos: torch.Tensor  # [M]
     target_flat: torch.Tensor  # [B] index into the flat move list
     outcome: torch.Tensor  # [B]
+    extra: dict | None = None  # step-1 inputs and labels (polybot.extras), when the stream makes them
 
     FIELDS = ("tiles", "scalars", "players", "tech", "rating", "moves", "move_pos", "target_flat", "outcome")
 
     def to(self, device) -> "Batch":
-        return Batch(*(getattr(self, f).to(device, non_blocking=True) for f in self.FIELDS))
+        extra = None if self.extra is None else {k: v.to(device, non_blocking=True) for k, v in self.extra.items()}
+        return Batch(*(getattr(self, f).to(device, non_blocking=True) for f in self.FIELDS), extra=extra)
 
     def pin(self) -> "Batch":
-        return Batch(*(getattr(self, f).pin_memory() for f in self.FIELDS))
+        extra = None if self.extra is None else {k: v.pin_memory() for k, v in self.extra.items()}
+        return Batch(*(getattr(self, f).pin_memory() for f in self.FIELDS), extra=extra)
 
     pin_memory = pin  # what DataLoader(pin_memory=True) calls
 

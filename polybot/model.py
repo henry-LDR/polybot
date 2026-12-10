@@ -21,6 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 MOVE_FIELDS = ("kind", "source", "target", "option", "opponent", "price")
+AUX_OPP, AUX_FUTURE, AUX_FOG = 7, 3, 5 + 7 + 10  # sizes of the guessing outputs (polybot.extras)
 
 
 @dataclass
@@ -34,6 +35,7 @@ class ModelConfig:
     opponents: int = 16
     attention: int = 0  # attention layers over the tiles, spread evenly between the residual blocks
     heads: int = 4
+    extras: bool = False  # step-1 inputs (counted in tile_channels and global_dim) and guessing outputs
 
 
 class GlobalPoolBias(nn.Module):
@@ -133,6 +135,10 @@ class PolicyValueNet(nn.Module):
         self.policy_mlp = nn.Sequential(nn.Linear(4 * c, c), nn.ReLU(), nn.Linear(c, 1))
         # value head
         self.value_mlp = nn.Sequential(nn.Linear(2 * c, c), nn.ReLU(), nn.Linear(c, 1))
+        if cfg.extras:  # guessing outputs (polybot.extras): opponent's hidden numbers, the next 5 turns, the fog
+            self.aux_opp = nn.Sequential(nn.Linear(2 * c, c), nn.ReLU(), nn.Linear(c, AUX_OPP))
+            self.aux_future = nn.Sequential(nn.Linear(2 * c, c), nn.ReLU(), nn.Linear(c, AUX_FUTURE))
+            self.aux_fog = nn.Sequential(nn.Conv2d(c, c, 1), nn.ReLU(), nn.Conv2d(c, AUX_FOG, 1))
 
     def trunk(self, tiles: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
         x = self.stem(tiles) + self.global_in(globals_)[:, :, None, None]
@@ -143,8 +149,8 @@ class PolicyValueNet(nn.Module):
                 x = self.attn[layer[i]](x)
         return F.relu(self.trunk_norm(x))
 
-    def forward(self, tiles, globals_, moves, move_pos):
-        """Returns (move_logits [M], value_logit [B])."""
+    def forward(self, tiles, globals_, moves, move_pos, aux: bool = False):
+        """Returns (move_logits [M], value_logit [B]), and with `aux` also the guessing outputs as a dict."""
         x = self.trunk(tiles, globals_)
         b, c, h, w = x.shape
         flat = x.flatten(2).transpose(1, 2)  # [B, H*W, C]
@@ -165,11 +171,36 @@ class PolicyValueNet(nn.Module):
         )
         logits = self.policy_mlp(move_feat).squeeze(1)
         value = self.value_mlp(pooled).squeeze(1)
+        if aux:
+            return logits, value, {"opp": self.aux_opp(pooled), "future": self.aux_future(pooled),
+                                   "fog": self.aux_fog(x).flatten(2)}
         return logits, value
 
     @staticmethod
     def global_to_move(pooled: torch.Tensor, move_pos: torch.Tensor, c: int) -> torch.Tensor:
         return pooled[move_pos, :c]  # the board's mean features, per move
+
+
+def load_partial(model: nn.Module, state: dict) -> list[str]:
+    """Load `state` into `model` where shapes allow: equal tensors are copied; an input layer that grew (the stem and
+    global_in, when inputs were added) gets the old weights in its first columns and zeros in the new ones. Returns
+    the names left as they were (new outputs, for instance)."""
+    own = model.state_dict()
+    skipped = []
+    for k, v in own.items():
+        w = state.get(k)
+        if w is None:
+            skipped.append(k)
+        elif w.shape == v.shape:
+            own[k] = w
+        elif w.dim() == v.dim() and w.shape[0] == v.shape[0] and all(a <= b for a, b in zip(w.shape, v.shape)):
+            grown = torch.zeros_like(v)
+            grown[tuple(slice(0, n) for n in w.shape)] = w
+            own[k] = grown
+        else:
+            skipped.append(k)
+    model.load_state_dict(own)
+    return skipped
 
 
 def segment_log_softmax(logits: torch.Tensor, move_pos: torch.Tensor, n_pos: int) -> torch.Tensor:

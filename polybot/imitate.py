@@ -24,10 +24,38 @@ import time
 
 import torch
 
-from polybot import bench, data
+import torch.nn.functional as F
+
+from polybot import bench, data, extras as ex
 from polybot.agent import Agent
-from polybot.encoding import GLOBAL_DIM, TILE_CHANNELS, encode
-from polybot.model import ModelConfig, PolicyValueNet, losses
+from polybot.encoding import dims, features
+from polybot.model import ModelConfig, PolicyValueNet, load_partial, losses
+
+AUX_KEYS = ("opp", "future", "fog_city", "fog_terrain", "fog_resource")
+
+
+def forward(model, cfg, b, dtype, device):
+    """The network's outputs on batch `b`: (logits, value, guessing outputs or None)."""
+    xg, xp = (b.extra["globals"], b.extra["planes"]) if cfg.extras else (None, None)
+    with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
+        x, g = features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp)
+        out = model(x, g, b.moves, b.move_pos, aux=cfg.extras)
+    return out if cfg.extras else (*out, None)
+
+
+def all_losses(cfg, b, logits, value, aux, value_starts: bool) -> dict:
+    """Every loss of batch `b`, as tensors: policy_nll, value_bce, acc, and with extras value_start_bce (the value at
+    the first decision of each turn) and the guessing outputs'."""
+    k = b.tiles.shape[0]
+    p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, k)
+    out = {"policy_nll": p, "value_bce": v, "acc": a}
+    if cfg.extras:
+        start = b.extra["turn_start"].bool()
+        out["value_start_bce"] = (F.binary_cross_entropy_with_logits(value.float()[start], b.outcome.float()[start])
+                                  if start.any() else value.float().sum() * 0.0)
+        out |= ex.aux_losses(aux, b.extra["label_globals"], b.extra["label_planes"], b.extra["future"])
+    out["value_train"] = out["value_start_bce"] if value_starts and cfg.extras else v
+    return out
 
 
 def amp_dtype(device, precision: str = "auto"):
@@ -83,20 +111,22 @@ class Learner:
         else:
             self.resumed = False
             if args.init:
-                path = os.path.join(args.init, name, f"ckpt_{args.init_which}.pt")
-                self.model.load_state_dict(torch.load(path, map_location=device, weights_only=False)["model"])
+                path = args.init if args.init.endswith(".pt") else os.path.join(args.init, name, f"ckpt_{args.init_which}.pt")
+                kept = load_partial(self.model, torch.load(path, map_location=device, weights_only=False)["model"])
+                if kept:
+                    print(json.dumps({"net": name, "init": path, "new_weights": len(kept)}), flush=True)
         self.log = open(os.path.join(self.dir, "metrics.jsonl"), "a")
 
     @staticmethod
     def fresh_run():
-        return {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0, "n": 0}
+        return {"n": 0}
 
     def train_step(self, b):
-        with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
-            x, g = encode(b.tiles, b.scalars, b.players, b.tech)
-            logits, value = self.model(x, g, b.moves, b.move_pos)
-        p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, b.tiles.shape[0])
-        loss = p + self.args.value_coef * v
+        logits, value, aux = forward(self.model, self.cfg, b, self.dtype, self.device)
+        ls = all_losses(self.cfg, b, logits, value, aux, self.args.value_starts)
+        loss = ls["policy_nll"] + self.args.value_coef * ls["value_train"]
+        if self.cfg.extras:
+            loss = loss + self.args.aux_coef * sum(ls[k] for k in AUX_KEYS)
         self.opt.zero_grad(set_to_none=True)
         self.scaler.scale(loss).backward()
         self.scaler.unscale_(self.opt)
@@ -105,8 +135,9 @@ class Learner:
         self.scaler.update()
         self.state["step"] += 1
         self.state["positions"] += b.tiles.shape[0]
-        for k, x in (("policy_nll", p), ("value_bce", v), ("acc", a)):
-            self.run[k] += x.detach().float()
+        for k, x in ls.items():
+            if k != "value_train":
+                self.run[k] = self.run.get(k, 0.0) + x.detach().float()
         self.run["n"] += 1
 
     def checkpoint(self, which: str):
@@ -117,8 +148,8 @@ class Learner:
 
 
 def evaluate(learners, batches_fn, device) -> dict:
-    """Validation loss and move match of each network over the same positions."""
-    tot = {l.name: {"policy_nll": 0.0, "value_bce": 0.0, "acc": 0.0} for l in learners}
+    """Validation losses and move match of each network over the same positions."""
+    tot = {l.name: {} for l in learners}
     n = 0
     for l in learners:
         l.model.eval()
@@ -127,12 +158,10 @@ def evaluate(learners, batches_fn, device) -> dict:
             b = b.to(device)
             k = b.tiles.shape[0]
             for l in learners:
-                with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
-                    x, g = encode(b.tiles, b.scalars, b.players, b.tech)
-                    logits, value = l.model(x, g, b.moves, b.move_pos)
-                p, v, a = losses(logits, value, b.move_pos, b.target_flat, b.outcome, k)
-                for key, val in (("policy_nll", p), ("value_bce", v), ("acc", a)):
-                    tot[l.name][key] += val.item() * k
+                logits, value, aux = forward(l.model, l.cfg, b, l.dtype, device)
+                for key, val in all_losses(l.cfg, b, logits, value, aux, False).items():
+                    if key != "value_train":
+                        tot[l.name][key] = tot[l.name].get(key, 0.0) + val.item() * k
             n += k
     for l in learners:
         l.model.train()
@@ -167,15 +196,25 @@ def main(argv=None):
     ap.add_argument("--save-every-min", type=float, default=10, help="checkpoint at least this often")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
+    ap.add_argument("--extras", action="store_true",
+                    help="step 1: score history, map type and village rules as inputs; guessing outputs")
+    ap.add_argument("--aux-coef", type=float, default=0.1, help="weight of each guessing output's loss")
+    ap.add_argument("--value-starts", action="store_true",
+                    help="train the value only on each turn's first decision (needs --extras)")
+    ap.add_argument("--rotate", action="store_true", help="turn each training batch by a random quarter turn")
     args = ap.parse_args(argv)
+    if args.value_starts and not args.extras:
+        ap.error("--value-starts needs --extras")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cudnn.benchmark = True
     dtype = amp_dtype(device, args.precision)
     os.makedirs(args.out, exist_ok=True)
     torch.manual_seed(args.seed)
-    learners = [Learner(name, ModelConfig(TILE_CHANNELS, GLOBAL_DIM, blocks=b, attention=a), args, device, dtype)
-                for name, b, a in parse_nets(args.nets)]
+    tile_ch, global_dim = dims(extras=args.extras)
+    learners = [Learner(name, ModelConfig(tile_ch, global_dim, blocks=b, attention=a, extras=args.extras), args,
+                        device, dtype) for name, b, a in parse_nets(args.nets)]
+    rot = torch.Generator().manual_seed(args.seed + 7)
     shared_path = os.path.join(args.out, "progress.json")
     shared = json.load(open(shared_path)) if os.path.exists(shared_path) else {}
     stage = shared.get("stage", {"epoch": 0, "restarts": 0, "step": 0})
@@ -196,7 +235,7 @@ def main(argv=None):
         games_h = val_human if full else quick if val_human else []
         games_a = val_ai
         return lambda: data.iterate(human=games_h, ai=games_a, batch_size=512, shuffle=False, buffer=8192,
-                                    workers=args.workers, pin=device.type == "cuda")
+                                    workers=args.workers, pin=device.type == "cuda", extras=args.extras)
 
     def agents(ls):
         return {l.name: Agent(None, device, model=l.model, name=l.name) for l in ls}
@@ -213,8 +252,8 @@ def main(argv=None):
             rec = {"step": l.state["step"], "positions": l.state["positions"], "epoch": stage["epoch"],
                    "secs": round(elapsed(), 1)}
             if not final:
-                rec |= {f"train_{k}": round(float(l.run[k]) / max(l.run["n"], 1), 4)
-                        for k in ("policy_nll", "value_bce", "acc")}
+                rec |= {f"train_{k}": round(float(v) / max(l.run["n"], 1), 4)
+                        for k, v in l.run.items() if k != "n"}
             rec |= m[l.name]
             if l.name in bm:
                 rec |= {"vs_crazy": bm[l.name]}
@@ -254,8 +293,10 @@ def main(argv=None):
             if args.ai_games else []
         st: dict = {}
         for b in data.iterate(human=human, ai=ai, batch_size=args.batch, seed=seed, buffer=args.buffer,
-                              workers=args.workers, pin=device.type == "cuda", stats=st):
+                              workers=args.workers, pin=device.type == "cuda", stats=st, extras=args.extras):
             b = b.to(device)
+            if args.rotate:
+                b = ex.rotate(b, int(torch.randint(4, (1,), generator=rot)))
             active = [l for l in learners if not l.state["stopped"]]
             if not active:
                 break

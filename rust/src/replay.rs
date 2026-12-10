@@ -6,13 +6,14 @@
 //! would offer, and which row was played. Human positions are exactly those of `engine_fast.replay_decisions` (the old
 //! exporter); AI positions are those of `polybot.gen_ai`.
 
+use crate::extras::{self, History, EXTRA_GLOBALS, EXTRA_PLANES, FUTURE, LABEL_GLOBALS, LABEL_PLANES};
 use crate::view::{self, Row, MAX_SEATS, MOVE_FIELDS, PLAYER_FIELDS, SCALAR_FIELDS, TILE_PLANES};
 use numpy::{PyArray1, PyArrayMethods};
 use polytopia_sim as engine;
 use engine::{BotDifficulty, Command, Engine, NATURE};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -33,6 +34,43 @@ struct Pos {
     rating: f32,
     outcome: f32,
     game: i32,
+    extra: Option<Box<Extra>>,
+}
+
+/// Step-1 inputs and labels of a position (see `extras`).
+struct Extra {
+    globals: [i32; EXTRA_GLOBALS],
+    planes: Box<[i16]>,
+    label_globals: [i32; LABEL_GLOBALS],
+    label_planes: Box<[i16]>,
+    future: [i32; FUTURE],
+    /// The mover's first decision of its turn (where the value is trained when only turn starts are used).
+    start: bool,
+}
+
+fn extra_of(e: &Engine, h: &History, start: bool) -> Box<Extra> {
+    let cells = e.s.map.tiles.len();
+    let mut x = Extra {
+        globals: [-1; EXTRA_GLOBALS],
+        planes: vec![0i16; EXTRA_PLANES * cells].into_boxed_slice(),
+        label_globals: [-1; LABEL_GLOBALS],
+        label_planes: vec![-1i16; LABEL_PLANES * cells].into_boxed_slice(),
+        future: [-1; FUTURE],
+        start,
+    };
+    h.globals(e, &mut x.globals);
+    extras::planes(e, &mut x.planes);
+    extras::labels(e, &mut x.label_globals, &mut x.label_planes);
+    Box::new(x)
+}
+
+/// The futures, once the game is over.
+fn fill_futures(out: &mut [Pos], h: &History) {
+    for p in out.iter_mut() {
+        if let Some(x) = p.extra.as_mut() {
+            x.future = h.future(p.mover, p.scalars[1].max(0) as u32);
+        }
+    }
 }
 
 /// Where a game comes from.
@@ -79,6 +117,7 @@ fn snapshot(e: &Engine, side: usize, tw: usize, offer: &[(Row, Option<Command>)]
         rating: 1500.0,
         outcome: 0.5,
         game,
+        extra: None,
     };
     view::write_view(e, &mut p.tiles, &mut p.scalars, &mut p.players, &mut p.tech);
     p
@@ -95,7 +134,7 @@ fn outcome_of(mover: u8, winners: &[u8]) -> f32 {
 }
 
 /// Every human decision of a recorded game, as `engine_fast.replay_decisions` collects them.
-fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32) -> Result<(Vec<Pos>, Counts), String> {
+fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32, with_extra: bool) -> Result<(Vec<Pos>, Counts), String> {
     let save = engine::engine::replay::SaveFile::open(path)?;
     let winners = Engine::from_state(save.current).game_winners();
     let mut e = Engine::from_state(save.initial);
@@ -107,6 +146,8 @@ fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32) 
     }
     let mut out = Vec::new();
     let mut n = Counts { games: 1, ..Counts::default() };
+    let mut hist = History::default();
+    let mut started = false;
     for c in &save.commands {
         if c.kind == 20 || c.player == NATURE {
             continue;
@@ -131,6 +172,9 @@ fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32) 
         if e.current_player() != c.player {
             return Err(format!("a record by player {} with player {} to move", c.player, e.current_player()));
         }
+        if with_extra && !e.is_over() {
+            started |= hist.update(&e);
+        }
         let human = e.player(c.player).is_some_and(|p| !p.auto_play);
         if human && !e.is_over() {
             let offer = view::offered(&e);
@@ -144,6 +188,9 @@ fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32) 
                         2 => ratings[1],
                         _ => 1500.0,
                     };
+                    if with_extra {
+                        p.extra = Some(extra_of(&e, &hist, std::mem::take(&mut started)));
+                    }
                     out.push(p);
                 }
                 None => n.not_offered += 1,
@@ -153,12 +200,13 @@ fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32) 
             return Err("the engine panicked applying a recorded command".into());
         }
     }
+    fill_futures(&mut out, &hist);
     n.positions = out.len() as u64;
     Ok((out, n))
 }
 
 /// Every decision of a built-in-AI game (both seats), as `polybot.gen_ai` records them.
-fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u32, game: i32) -> Result<(Vec<Pos>, Counts), String> {
+fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u32, game: i32, with_extra: bool) -> Result<(Vec<Pos>, Counts), String> {
     let (seed, tribes, map, handicap) = src;
     let mut e = view::new_game(seed, side as u16, tribes, map, MIGHT)?;
     for p in e.s.players.iter_mut().filter(|p| p.id != NATURE) {
@@ -168,6 +216,8 @@ fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u
     let mut out = Vec::new();
     let mut n = Counts { games: 1, ..Counts::default() };
     let (mut decisions, mut this_turn) = (0u32, 0u32);
+    let mut hist = History::default();
+    let mut started = false;
     loop {
         if e.is_over() {
             break;
@@ -175,6 +225,9 @@ fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u
         if decisions >= action_limit {
             n.truncated += 1;
             break;
+        }
+        if with_extra {
+            started |= hist.update(&e);
         }
         let me = e.current_player();
         let mut cmd = e.ai_get_move();
@@ -188,7 +241,11 @@ fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u
         let offer = view::offered(&e);
         let key = view::sort_key(&view::row(&e, me, &cmd));
         if let Some(pick) = offer.iter().position(|(r, _)| view::sort_key(r) == key) {
-            out.push(snapshot(&e, side, tw, &offer, pick, game));
+            let mut p = snapshot(&e, side, tw, &offer, pick, game);
+            if with_extra {
+                p.extra = Some(extra_of(&e, &hist, std::mem::take(&mut started)));
+            }
+            out.push(p);
         } else {
             n.not_offered += 1;
         }
@@ -205,6 +262,7 @@ fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u
     for p in &mut out {
         p.outcome = outcome_of(p.mover, &winners);
     }
+    fill_futures(&mut out, &hist);
     n.positions = out.len() as u64;
     Ok((out, n))
 }
@@ -241,6 +299,7 @@ struct Inner {
     side: usize,
     tech_width: usize,
     action_limit: u32,
+    extras: bool,
     counts: Counts,
 }
 
@@ -252,16 +311,16 @@ impl Inner {
             let picked: Vec<usize> = self.order[self.next..end].to_vec();
             self.next = end;
             let (sources, game_nos) = (&self.sources, &self.game_nos);
-            let (side, tw, limit) = (self.side, self.tech_width, self.action_limit);
+            let (side, tw, limit, with_extra) = (self.side, self.tech_width, self.action_limit, self.extras);
             let results: Vec<Result<(Vec<Pos>, Counts), String>> = self.threads.install(|| {
                 picked
                     .par_iter()
                     .map(|&i| {
                         let game = game_nos[i];
                         catch_unwind(AssertUnwindSafe(|| match &sources[i] {
-                            Source::Human { path, ratings } => human_game(path, *ratings, side, tw, game),
+                            Source::Human { path, ratings } => human_game(path, *ratings, side, tw, game, with_extra),
                             Source::Ai { seed, tribes, map, handicap } => {
-                                ai_game((*seed, tribes, *map, *handicap), side, tw, limit, game)
+                                ai_game((*seed, tribes, *map, *handicap), side, tw, limit, game, with_extra)
                             }
                         }))
                         .unwrap_or_else(|_| Err("the engine panicked".into()))
@@ -306,18 +365,7 @@ pub struct Stream {
     inner: Mutex<Inner>,
 }
 
-type Batch<'py> = (
-    Bound<'py, numpy::PyArray3<i16>>,
-    Bound<'py, numpy::PyArray2<i32>>,
-    Bound<'py, numpy::PyArray3<i32>>,
-    Bound<'py, numpy::PyArray2<i16>>,
-    Bound<'py, PyArray1<f32>>,
-    Bound<'py, numpy::PyArray2<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<f32>>,
-    Bound<'py, PyArray1<i32>>,
-);
+
 
 fn handicap(difficulty: &str) -> PyResult<i32> {
     let d = difficulty.parse::<BotDifficulty>().map_err(|e| PyValueError::new_err(format!("{difficulty:?}: {e}")))?;
@@ -331,7 +379,7 @@ impl Stream {
     /// difficulty, game number)`. One pass over all of them, in a shuffled order when `shuffle`; positions are drawn
     /// at random from a buffer of `buffer` positions (in order when not shuffled).
     #[new]
-    #[pyo3(signature = (human=Vec::new(), ai=Vec::new(), side=14, buffer=32768, shuffle=true, seed=0, workers=0, chunk=0, action_limit=3000))]
+    #[pyo3(signature = (human=Vec::new(), ai=Vec::new(), side=14, buffer=32768, shuffle=true, seed=0, workers=0, chunk=0, action_limit=3000, extras=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         human: Vec<(String, f32, f32, i32)>,
@@ -343,6 +391,7 @@ impl Stream {
         workers: usize,
         chunk: usize,
         action_limit: u32,
+        extras: bool,
     ) -> PyResult<Self> {
         let mut sources = Vec::with_capacity(human.len() + ai.len());
         let mut game_nos = Vec::with_capacity(sources.capacity());
@@ -382,6 +431,7 @@ impl Stream {
                 side,
                 tech_width: view::tech_width(),
                 action_limit,
+                extras,
                 counts: Counts::default(),
             }),
         })
@@ -389,8 +439,9 @@ impl Stream {
 
     /// The next `n` positions (fewer at the end; `None` once every game is used up) as `(tiles, scalars, players,
     /// tech, rating, moves, move_pos, target_flat, outcome, game)`: the fields of `polybot.shards.Batch` (rating not
-    /// yet normalised) plus each position's game number.
-    fn batch<'py>(&self, py: Python<'py>, n: usize) -> PyResult<Option<Batch<'py>>> {
+    /// yet normalised) plus each position's game number; with `extras`, then also `(extra_globals, extra_planes,
+    /// label_globals, label_planes, future, turn_start)` (see `extras.rs`).
+    fn batch<'py>(&self, py: Python<'py>, n: usize) -> PyResult<Option<Bound<'py, PyTuple>>> {
         let mut g = self.inner.try_lock().map_err(|_| PyValueError::new_err("the stream is in use by another thread"))?;
         let inner = &mut *g;
         let side = inner.side;
@@ -426,18 +477,38 @@ impl Stream {
             outcome.push(p.outcome);
             game.push(p.game);
         }
-        Ok(Some((
-            PyArray1::from_vec(py, tiles).reshape([k, TILE_PLANES, cells])?,
-            PyArray1::from_vec(py, scalars).reshape([k, SCALAR_FIELDS])?,
-            PyArray1::from_vec(py, players).reshape([k, MAX_SEATS, PLAYER_FIELDS])?,
-            PyArray1::from_vec(py, tech).reshape([k, tw])?,
-            PyArray1::from_vec(py, rating),
-            PyArray1::from_vec(py, moves).reshape([m, MOVE_FIELDS])?,
-            PyArray1::from_vec(py, move_pos),
-            PyArray1::from_vec(py, target),
-            PyArray1::from_vec(py, outcome),
-            PyArray1::from_vec(py, game),
-        )))
+        let mut items: Vec<Bound<'py, PyAny>> = vec![
+            PyArray1::from_vec(py, tiles).reshape([k, TILE_PLANES, cells])?.into_any(),
+            PyArray1::from_vec(py, scalars).reshape([k, SCALAR_FIELDS])?.into_any(),
+            PyArray1::from_vec(py, players).reshape([k, MAX_SEATS, PLAYER_FIELDS])?.into_any(),
+            PyArray1::from_vec(py, tech).reshape([k, tw])?.into_any(),
+            PyArray1::from_vec(py, rating).into_any(),
+            PyArray1::from_vec(py, moves).reshape([m, MOVE_FIELDS])?.into_any(),
+            PyArray1::from_vec(py, move_pos).into_any(),
+            PyArray1::from_vec(py, target).into_any(),
+            PyArray1::from_vec(py, outcome).into_any(),
+            PyArray1::from_vec(py, game).into_any(),
+        ];
+        if inner.extras {
+            let (mut xg, mut xp, mut lg, mut lp, mut fu) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut st: Vec<bool> = Vec::with_capacity(picked.len());
+            for p in &picked {
+                let x = p.extra.as_ref().expect("extras were collected");
+                xg.extend_from_slice(&x.globals);
+                xp.extend_from_slice(&x.planes);
+                lg.extend_from_slice(&x.label_globals);
+                lp.extend_from_slice(&x.label_planes);
+                fu.extend_from_slice(&x.future);
+                st.push(x.start);
+            }
+            items.push(PyArray1::from_vec(py, xg).reshape([k, EXTRA_GLOBALS])?.into_any());
+            items.push(PyArray1::from_vec(py, xp).reshape([k, EXTRA_PLANES, cells])?.into_any());
+            items.push(PyArray1::from_vec(py, lg).reshape([k, LABEL_GLOBALS])?.into_any());
+            items.push(PyArray1::from_vec(py, lp).reshape([k, LABEL_PLANES, cells])?.into_any());
+            items.push(PyArray1::from_vec(py, fu).reshape([k, FUTURE])?.into_any());
+            items.push(PyArray1::from_vec(py, st).into_any());
+        }
+        Ok(Some(PyTuple::new(py, items)?))
     }
 
     /// Games used so far and what came of them.

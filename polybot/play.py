@@ -16,8 +16,10 @@ def play(games, agents, slots: int = 512, max_turns: int = 60, action_limit: int
     """Play `games` to the end with `agents[k]` as "net:k"; returns one dict per game, in the order of `games`."""
     import polybot_core as core
 
+    extras = any(getattr(a, "extras", False) for a in agents)
+    kw = {"extras": True} if extras else {}
     pool = core.Pool(games, slots=slots, side=side, mode=mode, max_turns=max_turns, action_limit=action_limit,
-                     workers=workers, record=record)
+                     workers=workers, record=record, **kw)
     out: list[dict] = list(pool.finished())
     t0 = last = time.time()
     while pool.pending() > 0:
@@ -28,7 +30,10 @@ def play(games, agents, slots: int = 512, max_turns: int = 60, action_limit: int
             ids, tiles, scalars, players, tech, offsets, rows = pool.observe(k)
             if len(ids) == 0:
                 continue
-            pick, value = agents[k].act((tiles, scalars, players, tech), offsets, rows, np.arange(len(ids)))
+            views = (tiles, scalars, players, tech)
+            if getattr(agents[k], "extras", False):
+                views += pool.extras(k)
+            pick, value = agents[k].act(views, offsets, rows, np.arange(len(ids)))
             pool.act(ids.tolist(), pick.tolist(), None, value.astype(np.float32).tolist() if record else None)
         out.extend(pool.finished())
         if progress and time.time() - last > progress:

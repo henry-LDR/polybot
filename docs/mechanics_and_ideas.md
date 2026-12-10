@@ -850,7 +850,26 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
   3. 30 PPO updates of 64 games per network;
   4. an arena: each network against Crazy (200 games, before and after PPO) and the PPO networks against each other.
 
-**Still to move:** the new inputs and outputs (step 1), and map generation for pretraining.
+**Step 1, built (10 December; on with `python -m polybot.pipeline --step1`):**
+- Inputs (rust/src/extras.rs, polybot/extras.py): the map type (item 6); each side's score at the start of the
+  mover's last 5 turns and the changes between them (item 1); and three tile planes from the map generator's rules
+  (item 7): where a village is still possible, where the enemy capital is still possible, and how many seen
+  resources nearby have no city seen within 2 tiles of them (one must be hidden near).
+- The capital rule follows the generator's two paths. Dryland, lakes, archipelago and water world cut the map into a
+  2 x 2 grid and give each capital its own cell's inner square. Continents and pangea use the island rule: 2+ tiles
+  from the edge, never exactly 3, and more than 3 tiles from the other capital (with the grid rule as well, since the
+  game falls back to it). On 120 test games it never ruled out the real enemy capital, while marking only 10-24% of
+  the fog as possible. The village rule caught 89-100% of hidden villages and marks about half the fog.
+- Outputs, trained against the truth the simulator knows: the opponent's techs, cities, city levels, units, army
+  value, stars and score (item 3); city kind, terrain and resource for every unexplored tile (item 8); and the score
+  gap, cities and income at the start of the mover's turn 5 turns on (items 4 and 10).
+- The value is trained only at the first decision of each turn (item 10), and every training batch is turned by a
+  random quarter turn (item 12; mirrors are not used until the test in 7.3 is run).
+- An older checkpoint loads into the bigger network with the new inputs switched off, so it plays exactly as before
+  until training changes it (tests/test_extras.py).
+
+**Not yet:** the unexplained part of the opponent's score (item 2), the fading score reward (the rest of item 4),
+and pretraining on generated maps (item 9).
 
 **Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
 units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer

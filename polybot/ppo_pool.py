@@ -30,8 +30,8 @@ import torch
 import torch.nn.functional as F
 
 from polybot import bench
-from polybot.agent import RESIGN, Agent, amp_dtype, load_model, raw_batch
-from polybot.encoding import encode
+from polybot.agent import RESIGN, Agent, amp_dtype, load_model, raw_batch, raw_extras
+from polybot.encoding import features
 from polybot.imitate import atomic_save, write_json
 from polybot.model import segment_log_softmax
 
@@ -50,8 +50,9 @@ def policy(model, views, offsets, rows, device, dtype, sample: bool):
     n = len(views[0])
     idx = np.arange(n)
     tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(views, offsets, rows, idx, device)
+    xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
     with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
-        x, g = encode(tiles, scalars, players, tech)
+        x, g = features(tiles, scalars, players, tech, None, xg, xp)
         logits, value = model(x, g, moves, move_pos)
     logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
     logp = segment_log_softmax(logits, move_pos, n)
@@ -79,8 +80,9 @@ class Chunks:
 
     def join(self) -> dict:
         p = self.parts
-        out = {k: np.concatenate([x[k] for x in p]) for k in ("tiles", "scalars", "players", "tech", "rows", "clone",
-                                                               "pick", "logp", "value", "game", "seat")}
+        keys = ("tiles", "scalars", "players", "tech", "rows", "clone", "pick", "logp", "value", "game", "seat")
+        keys += ("xg", "xp") if "xg" in p[0] else ()
+        out = {k: np.concatenate([x[k] for x in p]) for k in keys}
         counts = np.concatenate([np.diff(x["offsets"]) for x in p])
         out["offsets"] = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
         out["order"] = np.arange(len(out["pick"]))
@@ -145,8 +147,10 @@ def play_round(learners, args, device, rng: random.Random, seed_base: int):
             owner.append((k, tag))
     import polybot_core as core
 
+    extras = any(l.model.cfg.extras for l in learners)
+    kw = {"extras": True} if extras else {}
     pool = core.Pool(games, slots=len(games), max_turns=args.max_turns, action_limit=args.action_limit,
-                     workers=args.workers)
+                     workers=args.workers, **kw)
     chunks = [Chunks() for _ in learners]
     finished = list(pool.finished())
     while pool.pending() > 0:
@@ -158,15 +162,18 @@ def play_round(learners, args, device, rng: random.Random, seed_base: int):
             if len(ids) == 0:
                 continue
             views = (tiles, scalars, players, tech)
+            if extras:
+                views += pool.extras(net)
             kind = nets[net]
             if kind[0] == "L":
                 l = learners[kind[1]]
                 pick, logp, value = policy(l.model, views, offsets, rows, device, l.dtype, sample=True)
                 clone = policy(l.clone, views, offsets, rows, device, l.dtype, sample=False)
+                more = {"xg": views[4], "xp": views[5]} if extras else {}
                 chunks[kind[1]].add(tiles=tiles, scalars=scalars, players=players.astype(np.int32), tech=tech,
                                     rows=rows, offsets=offsets, clone=clone, pick=pick, logp=logp, value=value,
                                     game=np.array(pool.games_of(ids.tolist()), np.int64),
-                                    seat=scalars[:, 0].astype(np.int64))
+                                    seat=scalars[:, 0].astype(np.int64), **more)
             else:
                 opp = learners[kind[1]].opponents[kind[2]]
                 pick, _ = opp.act(views, offsets, rows, np.arange(len(ids)))
@@ -217,6 +224,8 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
     model.eval()
     n = len(ro["pick"])
     views = (ro["tiles"], ro["scalars"], ro["players"], ro["tech"])
+    if "xg" in ro:
+        views += (ro["xg"], ro["xp"])
     stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl_clone": 0.0, "clipfrac": 0.0, "approx_kl": 0.0, "n": 0}
     adv_t = (adv - adv.mean()) / (adv.std() + 1e-8)
     for _ in range(args.epochs):
@@ -229,8 +238,9 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
             move_rows = np.repeat(ro["offsets"][idx] - flat_start, c) + np.arange(int(c.sum()))
             clone_lp = torch.from_numpy(ro["clone"][move_rows]).to(device).clamp(min=-1e4)
             m = len(idx)
+            xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
             with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
-                x, g = encode(t, s, p, te)
+                x, g = features(t, s, p, te, None, xg, xp)
                 logits, value = model(x, g, moves, move_pos)
             logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
             logp = segment_log_softmax(logits, move_pos, m)

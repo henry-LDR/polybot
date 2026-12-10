@@ -63,23 +63,29 @@ def ai_games(n: int, seed: int = 0, difficulties=("hard", "crazy")) -> list[tupl
              AI_GAME_BASE + 1_000_000 * seed + k) for k in range(n)]
 
 
+EXTRA_KEYS = ("globals", "planes", "label_globals", "label_planes", "future", "turn_start")
+
+
 def to_batch(parts) -> Batch:
-    tiles, scalars, players, tech, rating, moves, move_pos, target, outcome, _game = parts
+    tiles, scalars, players, tech, rating, moves, move_pos, target, outcome, _game = parts[:10]
     t = torch.from_numpy
+    extra = {k: t(v) for k, v in zip(EXTRA_KEYS, parts[10:])} if len(parts) > 10 else None
     return Batch(tiles=t(tiles), scalars=t(scalars), players=t(players), tech=t(tech),
                  rating=t((rating - RATING_MEAN) / RATING_SCALE), moves=t(moves), move_pos=t(move_pos),
-                 target_flat=t(target), outcome=t(outcome))
+                 target_flat=t(target), outcome=t(outcome), extra=extra)
 
 
 def iterate(human=(), ai=(), batch_size: int = 256, shuffle: bool = True, seed: int = 0, buffer: int = 32768,
             workers: int = 0, prefetch: int = 4, pin: bool = False, side: int = 14, drop_last: bool | None = None,
-            stats: dict | None = None) -> Iterator[Batch]:
+            stats: dict | None = None, extras: bool = False) -> Iterator[Batch]:
     """One pass over the games as batches, made by a background thread (the Rust side releases the GIL, so the
-    training loop keeps running). `stats`, if given, is filled with the stream's counts at the end."""
+    training loop keeps running). `stats`, if given, is filled with the stream's counts at the end. With `extras`,
+    each batch also carries the step-1 inputs and labels (`Batch.extra`, keys `EXTRA_KEYS`)."""
     import polybot_core as core
 
+    kw = {"extras": True} if extras else {}
     stream = core.Stream(human=list(human), ai=list(ai), side=side, buffer=buffer, shuffle=shuffle, seed=seed,
-                         workers=workers)
+                         workers=workers, **kw)
     drop_last = shuffle if drop_last is None else drop_last
     q: queue.Queue = queue.Queue(maxsize=prefetch)
     done = object()
@@ -114,13 +120,15 @@ def iterate(human=(), ai=(), batch_size: int = 256, shuffle: bool = True, seed: 
         raise err[0]
 
 
-def positions(human=(), ai=(), side: int = 14, workers: int = 0) -> dict:
+def positions(human=(), ai=(), side: int = 14, workers: int = 0, extras: bool = False) -> dict:
     """Every position of the given games, in order, as numpy arrays (for tests and small evaluations)."""
     import polybot_core as core
 
-    s = core.Stream(human=list(human), ai=list(ai), side=side, buffer=1 << 30, shuffle=False, workers=workers)
+    kw = {"extras": True} if extras else {}
+    s = core.Stream(human=list(human), ai=list(ai), side=side, buffer=1 << 30, shuffle=False, workers=workers, **kw)
     parts = s.batch(1 << 30)
     keys = ("tiles", "scalars", "players", "tech", "rating", "moves", "move_pos", "target_flat", "outcome", "game")
+    keys += tuple(f"extra_{k}" for k in EXTRA_KEYS) if extras else ()
     return {k: v for k, v in zip(keys, parts)} if parts is not None else {}
 
 

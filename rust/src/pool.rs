@@ -3,6 +3,7 @@
 //! measures each game as it goes; Python only runs the networks: `observe(net)` hands over every position waiting on
 //! that network, `act` plays the chosen rows.
 
+use crate::extras::{self, History, EXTRA_GLOBALS, EXTRA_PLANES};
 use crate::stats::GameStats;
 use crate::view::{self, Row, MAX_SEATS, MOVE_FIELDS, PLAYER_FIELDS, SCALAR_FIELDS, TILE_PLANES};
 use numpy::{PyArray1, PyArrayMethods};
@@ -55,6 +56,7 @@ struct Cfg {
     max_turns: u32,
     action_limit: u32,
     record: bool,
+    extras: bool,
 }
 
 /// One decision a network made, kept when the pool records.
@@ -95,6 +97,7 @@ struct Slot {
     reason: String,
     stats: GameStats,
     trace: Vec<Decision>,
+    hist: History,
 }
 
 impl Slot {
@@ -181,6 +184,9 @@ impl Slot {
             if (turn, mover) != self.seen {
                 self.seen = (turn, mover);
                 self.stats.turn_start(e, mover, turn);
+                if cfg.extras {
+                    self.hist.update(e);
+                }
             }
             if turn >= cfg.max_turns {
                 self.end(TURN_LIMIT, 0, "the turn limit was reached");
@@ -366,6 +372,25 @@ impl Inner {
         w
     }
 
+    /// The step-1 inputs of the positions `waiting(net)` returns, in the same order.
+    fn extras(&mut self, net: u16) -> (Vec<i32>, Vec<i16>) {
+        let cells = usize::from(self.cfg.side) * usize::from(self.cfg.side);
+        let mut targets: Vec<&mut Slot> = self.slots.iter_mut().filter(|s| s.waiting_on() == Some(net)).collect();
+        let k = targets.len();
+        let (mut g, mut p) = (vec![-1i32; k * EXTRA_GLOBALS], vec![0i16; k * EXTRA_PLANES * cells]);
+        self.threads.install(|| {
+            g.par_chunks_mut(EXTRA_GLOBALS)
+                .zip(p.par_chunks_mut((EXTRA_PLANES * cells).max(1)))
+                .zip(targets.par_iter_mut())
+                .for_each(|((g, p), slot)| {
+                    let e = slot.game.as_ref().expect("a waiting slot has a game");
+                    slot.hist.globals(e, g);
+                    extras::planes(e, p);
+                })
+        });
+        (g, p)
+    }
+
     fn act(&mut self, work: &[Option<(i64, f32, f32)>]) -> usize {
         let cfg = &self.cfg;
         let slots = &mut self.slots;
@@ -407,7 +432,7 @@ impl Pool {
     /// `slots` games run at once. A game still going at the start of turn `max_turns`, or after `action_limit`
     /// commands, is stopped without a winner. With `record`, the networks' decisions (pick, log-prob, value) are kept.
     #[new]
-    #[pyo3(signature = (games, slots=256, side=14, mode=4, max_turns=60, action_limit=3000, workers=0, record=false))]
+    #[pyo3(signature = (games, slots=256, side=14, mode=4, max_turns=60, action_limit=3000, workers=0, record=false, extras=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -419,6 +444,7 @@ impl Pool {
         action_limit: u32,
         workers: usize,
         record: bool,
+        extras: bool,
     ) -> PyResult<Self> {
         let mut specs = Vec::with_capacity(games.len());
         for (seed, tribes, map, seats) in games {
@@ -439,7 +465,7 @@ impl Pool {
             next: 0,
             collected: 0,
             done: Vec::new(),
-            cfg: Cfg { side, mode, max_turns, action_limit, record },
+            cfg: Cfg { side, mode, max_turns, action_limit, record, extras },
             threads,
             tech_width: view::tech_width(),
         };
@@ -497,6 +523,28 @@ impl Pool {
             PyArray1::from_vec(py, w.tech).reshape([k, width])?,
             PyArray1::from_vec(py, w.offsets),
             PyArray1::from_vec(py, w.rows).reshape([m, MOVE_FIELDS])?,
+        ))
+    }
+
+    /// The step-1 inputs (see `extras.rs`) of the positions `observe(net)` returns, in the same order:
+    /// `(globals [k, EXTRA_GLOBALS], planes [k, EXTRA_PLANES, cells])`. Needs a pool made with `extras=True`; call it
+    /// before `act`.
+    fn extras<'py>(
+        &self,
+        py: Python<'py>,
+        net: u16,
+    ) -> PyResult<(Bound<'py, numpy::PyArray2<i32>>, Bound<'py, numpy::PyArray3<i16>>)> {
+        let mut g = locked(self)?;
+        if !g.cfg.extras {
+            return Err(PyValueError::new_err("the pool was made without extras=True"));
+        }
+        let inner = &mut *g;
+        let cells = usize::from(inner.cfg.side) * usize::from(inner.cfg.side);
+        let (gl, pl) = py.allow_threads(|| inner.extras(net));
+        let k = gl.len() / EXTRA_GLOBALS;
+        Ok((
+            PyArray1::from_vec(py, gl).reshape([k, EXTRA_GLOBALS])?,
+            PyArray1::from_vec(py, pl).reshape([k, EXTRA_PLANES, cells])?,
         ))
     }
 

@@ -111,3 +111,21 @@ def encode(tiles: torch.Tensor, scalars: torch.Tensor, players: torch.Tensor, te
     if rating is not None:
         g.append(rating.float()[:, None])
     return x, torch.cat([v.to(dtype) for v in g], dim=1)
+
+
+def dims(extras: bool = False, rating: bool = False) -> tuple[int, int]:
+    """(tile channels, global dim) of the network's input."""
+    from polybot.extras import EXTRA_GLOBAL_DIM, EXTRA_TILE_CHANNELS
+
+    return (TILE_CHANNELS + EXTRA_TILE_CHANNELS * extras, GLOBAL_DIM + EXTRA_GLOBAL_DIM * extras + int(rating))
+
+
+def features(tiles, scalars, players, tech, rating=None, xg=None, xp=None, dtype=torch.float32):
+    """`encode`, plus the step-1 inputs (polybot.extras) when `xg` and `xp` are given."""
+    x, g = encode(tiles, scalars, players, tech, rating, dtype)
+    if xg is None:
+        return x, g
+    from polybot.extras import encode_extra
+
+    ex, eg = encode_extra(xg, xp, dtype)
+    return torch.cat([x, ex.to(x.dtype)], dim=1), torch.cat([g, eg.to(g.dtype)], dim=1)
