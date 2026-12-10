@@ -263,16 +263,18 @@ def main(argv=None):
                 l.train_step(b)
             stage["step"] += 1
             rate_n += b.tiles.shape[0]
-            if args.max_steps and stage["step"] >= args.max_steps:
-                for l in learners:
-                    l.state["stopped"] = True
-            if stage["step"] % args.eval_every == 0 or (args.max_steps and stage["step"] >= args.max_steps):
+            at_limit = bool(args.max_steps) and stage["step"] >= args.max_steps
+            if stage["step"] % args.eval_every == 0 or at_limit:
                 if device.type == "cuda":
                     torch.cuda.synchronize()
                 shared["positions_per_sec"] = round(rate_n / (time.time() - rate_t), 1)
                 evaluation()
                 rate_t, rate_n = time.time(), 0
                 last_save = time.time()
+            if at_limit:
+                for l in learners:
+                    l.state["stopped"] = True
+                    l.checkpoint("last")
             elif time.time() - last_save > 60 * args.save_every_min:
                 for l in learners:
                     l.checkpoint("last")

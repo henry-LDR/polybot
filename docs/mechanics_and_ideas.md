@@ -835,12 +835,23 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
   - 256 self-play games: 184 games a minute, 2,231 network decisions a second, about 730 decisions per game.
   - The network is now the bottleneck (70 of 83 s in self-play); the Rust side takes the rest.
 
-**Still to move:** replaying human games into training batches (replacing the 76 GB of shards), PPO on the pool, the new inputs and outputs, and map generation for pretraining.
+**Also done (10 December):**
+- `polybot_core.Stream` makes training batches straight from games, so the 76 GB of stored positions are no longer
+  needed: recorded human games are replayed from their save files (0.3 GB), and built-in-AI games are played from
+  seeds. tests/test_stream_parity.py checks that its positions equal the old exporters' exactly. On 2 threads it gives
+  about 7,500 human positions a second, or 2,900 from fresh AI games, well above what one GPU trains on.
+- `polybot/imitate.py` trains several networks in lockstep on the same batches (a fair comparison, and the games are
+  replayed once). `polybot/ppo_pool.py` runs PPO for several networks on one pool. Both benchmark every network
+  against the built-in Crazy AI at every evaluation, checkpoint at least every 10 minutes, and resume after an
+  interruption.
+- `polybot/pipeline.py` runs the comparison start to finish (arm C's recipe, the bake-off winner):
+  1. imitation on about 4,500 fresh built-in-AI games (about 3M positions);
+  2. imitation on the elite and strong human games, early-stopped on the held-out players' games;
+  3. 30 PPO updates of 64 games per network;
+  4. an arena: each network against Crazy (200 games, before and after PPO) and the PPO networks against each other.
 
-**Colab budget:** a G4 (RTX PRO 6000, 96 GB, 48 CPU cores) burns about 10 compute units an hour, so 250 units buy about 25 hours; an L4 burns about 2 an hour. Estimate for the three-network comparison:
-- imitation, about 1.5 hours;
-- PPO for the three networks, about 3.5 hours;
-- map pretraining and arenas, about 1 hour;
-- plus about 40% for setup, idle time and reruns.
+**Still to move:** the new inputs and outputs (step 1), and map generation for pretraining.
 
-That makes about 8–13 G4 hours, or 80–130 units. The first G4 hour measures the real speeds (and an L4's, which may be better value for a network this small), and the plan is re-checked before the long runs.
+**Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
+units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer
+GPUs), Rust threads on every core, and checkpoints, logs and the built Rust module on Google Drive.
