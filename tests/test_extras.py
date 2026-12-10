@@ -85,6 +85,88 @@ def test_old_checkpoint_loads_into_the_bigger_network():
     assert aux["fog"].shape[-1] == b.tiles.shape[-1]
 
 
+def test_step2_inputs(ai_positions):
+    xg, xp, tiles = ai_positions["extra_globals"], ai_positions["extra_planes"], ai_positions["tiles"]
+    assert xg.shape[1] == ex.STEP1_GLOBALS + ex.STEP2_GLOBALS
+    assert xp.shape[1] == ex.STEP1_PLANES + ex.STEP2_PLANES + ex.STEP3_PLANES == core.EXTRA_PLANES
+    g2, p2 = xg[:, ex.STEP1_GLOBALS:], xp[:, ex.STEP1_PLANES:ex.STEP1_PLANES + ex.STEP2_PLANES]
+    assert (g2[:, 1] >= g2[:, 0]).all() and (g2[:, 2] >= 1).all()  # stars after income; the mover has a city
+    explored = tiles[:, 0] > 0
+    assert np.isin(p2[:, 3][explored], (10, 15, 40)).all() and (p2[:, 3][~explored] == 0).all()
+    assert ((p2[:, 9] > 0) == (tiles[:, 14] > 0)).all()  # unit stats exactly where a unit is visible
+    assert p2[:, 10].any() and set(np.unique(p2[:, 10:12])) <= {0, 1}  # enemy memory
+    travel = p2[:, 12]
+    mine = (tiles[:, 14] > 0) & (travel == 1)  # cost 0 where my own units stand
+    assert mine.any() and travel.max() <= 30 and (travel > 0).mean() > 0.5
+    # version 1 reads only the step-1 part, so step-1 networks see the same inputs as before
+    x1, g1 = ex.encode_extra(torch.from_numpy(xg[:8]), torch.from_numpy(xp[:8]), version=1)
+    x2, g2t = ex.encode_extra(torch.from_numpy(xg[:8]), torch.from_numpy(xp[:8]), version=2)
+    assert (x1.shape[1], g1.shape[1]) == ex.extra_dims(1) and (x2.shape[1], g2t.shape[1]) == ex.extra_dims(2)
+    assert torch.equal(x2[:, :x1.shape[1]], x1) and torch.equal(g2t[:, :g1.shape[1]], g1)
+
+
+def test_step1_network_grows_into_step2():
+    old = PolicyValueNet(ModelConfig(*dims(extras=1), blocks=2, extras=1))
+    new = PolicyValueNet(ModelConfig(*dims(extras=2), blocks=2, extras=2))
+    kept = load_partial(new, old.state_dict())
+    assert kept == ["price_fc.weight", "price_fc.bias"] or set(kept) == {"price_fc.weight", "price_fc.bias"}
+    b = next(data.iterate(ai=data.ai_games(1, seed=6), batch_size=16, shuffle=False, extras=True))
+    old.eval(), new.eval()
+    xg, xp = b.extra["globals"], b.extra["planes"]
+    with torch.no_grad():
+        l1, v1, _ = old(*features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp, version=1), b.moves,
+                        b.move_pos, aux=True)
+        l2, v2, _ = new(*features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp, version=2), b.moves,
+                        b.move_pos, aux=True)
+    assert torch.allclose(l1, l2, atol=1e-5) and torch.allclose(v1, v2, atol=1e-5)
+
+
+def test_move_effects():
+    P = data.positions(ai=data.ai_games(6, seed=5), workers=4, extras=True, effects=True)
+    moves = P["moves"]
+    assert moves.shape[1] == 6 + core.EFFECTS
+    kind, price, fx = moves[:, 0], moves[:, 5], moves[:, 6:]
+    stars, dealt, explored = fx[:, 0], fx[:, 6], fx[:, 8]
+    for k in (5, 8):  # train and research cost exactly their price
+        rows = kind == k
+        assert rows.any() and (stars[rows] == -price[rows]).all()
+    attack = kind == 2
+    # a badly hurt attacker can round its damage down to 0 (and die to the counter-attack, unless it shoots from range)
+    assert attack.any() and (dealt[attack] > 0).mean() > 0.9
+    move = kind == 6
+    assert (stars[move] == 0).all() and (explored[move] >= 0).all() and explored[move].any()
+    for k in (14, core.RESIGN):  # ruins (random) and resigning get no preview
+        assert (fx[kind == k] == 0).all()
+    planes = P["extra_planes"][:, ex.STEP1_PLANES + ex.STEP2_PLANES:]
+    assert planes.shape[1] == ex.STEP3_PLANES and planes[:, 0].any() and planes[:, 2].any()
+
+
+def test_pool_effects_line_up_with_rows():
+    games = [(91, [2, 3], 1, ["net:0", "ai:hard"])]
+    pool = core.Pool(games, slots=1, extras=True)
+    ids, tiles, scalars, players, tech, offsets, rows = pool.observe(0)
+    fx = pool.effects(0)
+    assert fx.shape == (len(rows), core.EFFECTS)
+    train = rows[:, 0] == 5
+    assert (fx[train, 0] == -rows[train, 5]).all()
+
+
+def test_step2_network_grows_into_step3():
+    old = PolicyValueNet(ModelConfig(*dims(extras=2), blocks=2, extras=2))
+    new = PolicyValueNet(ModelConfig(*dims(extras=3), blocks=2, extras=3))
+    kept = load_partial(new, old.state_dict())
+    assert set(kept) == {"effect_fc.weight", "effect_fc.bias"}
+    b = next(data.iterate(ai=data.ai_games(1, seed=6), batch_size=16, shuffle=False, extras=True, effects=True))
+    old.eval(), new.eval()
+    xg, xp = b.extra["globals"], b.extra["planes"]
+    with torch.no_grad():
+        l2, v2, _ = old(*features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp, version=2), b.moves,
+                        b.move_pos, aux=True)
+        l3, v3, _ = new(*features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp, version=3), b.moves,
+                        b.move_pos, aux=True)
+    assert torch.allclose(l2, l3, atol=1e-5) and torch.allclose(v2, v3, atol=1e-5)
+
+
 def test_generated_maps():
     gen = core.Maps(seed=2, workers=2)
     tiles, scalars, players, tech, xg, xp, lp = gen.batch(64)

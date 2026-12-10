@@ -11,19 +11,37 @@
 //!   capital is possible here (see `capital_possible`); and how many seen resources within 2 tiles have no city seen
 //!   within 2 tiles of them (resources only appear within 2 tiles of a village or city, so one must be hidden near).
 //!
+//! Step 2 (items 17, 18, 21, 22 and 23) adds, after those:
+//! - globals: next turn's income, stars after it, cities, units, free unit slots in all cities;
+//! - tile planes: population a seen city still needs to level up; free unit slots of my cities; a seen city with
+//!   another player's unit on it (siege); the defence bonus my unit would get on each explored tile (10, 15 with the
+//!   terrain's defence tech, 15 in my city, 40 behind its wall); the defence bonus of each visible enemy unit; attack,
+//!   defence, movement, range and maximum health of each visible unit; where enemy units stood at the start of my
+//!   previous two turns; and the travel cost from my nearest unit to each tile (see `travel_cost`).
+//!
+//! Step 3 adds the threat planes of `effects::threat` (item 27).
+//!
+//! Networks trained on step 1 read only the first `STEP1_GLOBALS` globals and `STEP1_PLANES` planes.
+//!
 //! Labels (training only): the opponent's hidden numbers (item 3); what is under the fog (item 8); and, once the game
 //! is over, the mover's score gap, cities and income at the start of its turn `AHEAD` turns on (items 4 and 10).
 
 use crate::view::{other_seat, CITY};
 use polytopia_sim as engine;
 use engine::rules::economy;
+use engine::engine::tables::terrain;
 use engine::{Engine, NATURE};
 
 const RUIN: i32 = 2;
 pub const HISTORY: usize = 5;
 pub const AHEAD: u32 = 5;
-pub const EXTRA_GLOBALS: usize = 1 + 3 * HISTORY;
-pub const EXTRA_PLANES: usize = 3;
+pub const STEP1_GLOBALS: usize = 1 + 3 * HISTORY;
+pub const STEP1_PLANES: usize = 3;
+pub const STEP2_GLOBALS: usize = 5;
+pub const STEP2_PLANES: usize = 13;
+pub const STEP3_PLANES: usize = crate::effects::THREAT_PLANES;
+pub const EXTRA_GLOBALS: usize = STEP1_GLOBALS + STEP2_GLOBALS;
+pub const EXTRA_PLANES: usize = STEP1_PLANES + STEP2_PLANES + STEP3_PLANES;
 /// The opponent's techs, cities, city levels, units, army value (unit costs), stars and score.
 pub const LABEL_GLOBALS: usize = 7;
 /// Under the fog (-1 on explored tiles): city kind (0 none, 1 village, 2 enemy city, 3 enemy capital, 4 other),
@@ -41,6 +59,8 @@ pub struct History {
     seen: Vec<Vec<(u32, i32, i32, i32)>>,
     /// Per player id: (turn, [score gap, cities, income]) at the start of each of its turns.
     marks: Vec<Vec<(u32, [i32; FUTURE])>>,
+    /// Per player id: the tiles of the enemy units it could see at the start of each of its turns.
+    enemies: Vec<Vec<Vec<u16>>>,
     last: Option<(u32, u8)>,
 }
 
@@ -87,7 +107,16 @@ impl History {
         if self.seen.len() <= i {
             self.seen.resize(i + 1, Vec::new());
             self.marks.resize(i + 1, Vec::new());
+            self.enemies.resize(i + 1, Vec::new());
         }
+        let seen_enemies = e
+            .s
+            .units
+            .iter()
+            .filter(|u| u.owner != me && e.visible_unit_for(u.coordinates, me).is_some_and(|v| v.id == u.id))
+            .filter_map(|u| e.tile_index(u.coordinates).map(|t| t as u16))
+            .collect();
+        self.enemies[i].push(seen_enemies);
         let opp = other_seat(e, me);
         let mine = score_of(e, me);
         let theirs = score_of(e, opp);
@@ -107,7 +136,8 @@ impl History {
     /// The extra globals of the player to move (`EXTRA_GLOBALS` values).
     pub fn globals(&self, e: &Engine, out: &mut [i32]) {
         out.fill(-1);
-        out[1 + 2 * HISTORY..].fill(0);
+        out[1 + 2 * HISTORY..STEP1_GLOBALS].fill(0);
+        step2_globals(e, &mut out[STEP1_GLOBALS..]);
         out[0] = e.s.settings.map_preset;
         let me = usize::from(e.current_player());
         if let Some(s) = self.seen.get(me) {
@@ -117,6 +147,133 @@ impl History {
                 out[1 + 2 * HISTORY + k] = *hidden;
             }
         }
+    }
+}
+
+fn city_level(e: &Engine, t: &engine::Tile) -> i32 {
+    e.improvement_rt(t.coordinates).map_or(0, |m| i32::from(m.level))
+}
+
+fn step2_globals(e: &Engine, out: &mut [i32]) {
+    let me = e.current_player();
+    let income = e.income(me);
+    let stars = e.s.players.iter().find(|p| p.id == me).map_or(0, |p| p.currency);
+    let (mut cities, mut free) = (0, 0);
+    for t in e.s.map.tiles.iter().filter(|t| t.owner == me && t.improvement == CITY) {
+        cities += 1;
+        free += (city_level(e, t) + 1 - e.city_unit_count(t.coordinates)).max(0);
+    }
+    let units = e.s.units.iter().filter(|u| u.owner == me).count() as i32;
+    out.copy_from_slice(&[income, stars + income, cities, units, free]);
+}
+
+/// Step-2 tile planes of the player to move (`STEP2_PLANES` x cells).
+fn step2_planes(e: &Engine, hist: &History, out: &mut [i16]) {
+    let me = e.current_player();
+    let cells = e.s.map.tiles.len();
+    let my_techs = e.techs(me);
+    for (i, t) in e.s.map.tiles.iter().enumerate() {
+        if !e.is_explored(me, i) {
+            continue;
+        }
+        let mut set = |k: usize, v: i32| out[k * cells + i] = v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let unit = e.visible_unit_for(t.coordinates, me);
+        if t.improvement == CITY {
+            let rt = e.improvement_rt(t.coordinates);
+            let level = rt.map_or(0, |m| i32::from(m.level));
+            set(0, (level + 1 - rt.map_or(0, |m| i32::from(m.population))).max(0));
+            if t.owner == me {
+                set(1, (level + 1 - e.city_unit_count(t.coordinates)).max(0));
+            }
+            set(2, i32::from(unit.is_some_and(|u| u.owner != t.owner && t.owner != 0)));
+        }
+        let wall = t.improvement == CITY
+            && t.owner == me
+            && e.improvement_rt(t.coordinates).is_some_and(|r| r.rewards.contains(&engine::CityReward::CityWall));
+        let mine = if wall {
+            40
+        } else if (t.improvement == CITY && t.owner == me) || e.t.unlocked_defence_bonus(my_techs, t.terrain) >= 2 {
+            15
+        } else {
+            10
+        };
+        set(3, mine);
+        if let Some(u) = unit {
+            if u.owner != me {
+                set(4, e.defence_bonus(u));
+            }
+            if let Some(info) = e.t.unit(u.type_idx) {
+                set(5, info.data.attack);
+                set(6, info.data.defence);
+                set(7, info.data.movement);
+                set(8, info.data.range);
+            }
+            set(9, e.max_health(u));
+        }
+    }
+    travel_cost(e, &mut out[12 * cells..13 * cells]);
+    if let Some(past) = hist.enemies.get(usize::from(me)) {
+        // the newest record is this turn's start (what the view already shows); memory is the two before it
+        for (k, rec) in past.iter().rev().skip(1).take(2).enumerate() {
+            for &t in rec {
+                out[(10 + k) * cells + usize::from(t)] = 1;
+            }
+        }
+    }
+}
+
+/// Item 19: 1 + the cheapest travel cost from any of my units to each tile (0: none can get there), at most 30. A
+/// step to one of the 8 neighbours costs 1, or 2 onto a forest or mountain without a road (they end the move); each
+/// unit enters only terrain it may. Unexplored tiles count as passable at cost 1, since the mover cannot know better.
+fn travel_cost(e: &Engine, out: &mut [i16]) {
+    let me = e.current_player();
+    travel_cost_from(e, e.s.units.iter().filter(|u| u.owner == me), out);
+}
+
+/// `travel_cost` from the given units, over what the player to move has explored.
+pub(crate) fn travel_cost_from<'a>(e: &'a Engine, units: impl Iterator<Item = &'a engine::UnitState>, out: &mut [i16]) {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let me = e.current_player();
+    let tiles = &e.s.map.tiles;
+    let cells = tiles.len();
+    let side = (cells as f64).sqrt().round() as i32;
+    let explored: Vec<bool> = (0..cells).map(|i| e.is_explored(me, i)).collect();
+    let mut best = vec![u8::MAX; cells];
+    let mut dist = vec![u8::MAX; cells];
+    for u in units {
+        let Some(start) = e.tile_index(u.coordinates) else { continue };
+        let allowed = e.allowed_terrain(u);
+        dist.fill(u8::MAX);
+        dist[start] = 0;
+        let mut heap = BinaryHeap::from([Reverse((0u8, start))]);
+        while let Some(Reverse((d, i))) = heap.pop() {
+            if d > dist[i] || d >= 29 {
+                continue;
+            }
+            for j in chebyshev_near(side, i, 1) {
+                let t = &tiles[j];
+                let step = if !explored[j] {
+                    1
+                } else if !allowed.contains(&t.terrain) {
+                    continue;
+                } else if !t.has_road && matches!(t.terrain, terrain::FOREST | terrain::MOUNTAIN) {
+                    2
+                } else {
+                    1
+                };
+                if d + step < dist[j] {
+                    dist[j] = d + step;
+                    heap.push(Reverse((d + step, j)));
+                }
+            }
+        }
+        for (b, d) in best.iter_mut().zip(&dist) {
+            *b = (*b).min(*d);
+        }
+    }
+    for (o, b) in out.iter_mut().zip(best) {
+        *o = if b == u8::MAX { 0 } else { i16::from(b.min(29)) + 1 };
     }
 }
 
@@ -176,7 +333,7 @@ fn capital_possible(map: i32, width: i32, players: i32, x: i32, y: i32, mine: Op
     noise || (ex.min(ey) >= 2 && ex != 3 && ey != 3 && far)
 }
 
-fn chebyshev_near(side: i32, i: usize, r: i32) -> impl Iterator<Item = usize> {
+pub(crate) fn chebyshev_near(side: i32, i: usize, r: i32) -> impl Iterator<Item = usize> {
     let (x, y) = ((i as i32) % side, (i as i32) / side);
     (-r..=r).flat_map(move |dy| (-r..=r).map(move |dx| (x + dx, y + dy))).filter_map(move |(xx, yy)| {
         (xx >= 0 && yy >= 0 && xx < side && yy < side).then_some((yy * side + xx) as usize)
@@ -184,7 +341,7 @@ fn chebyshev_near(side: i32, i: usize, r: i32) -> impl Iterator<Item = usize> {
 }
 
 /// The extra tile planes of the player to move (`EXTRA_PLANES` x cells, row-major by plane).
-pub fn planes(e: &Engine, out: &mut [i16]) {
+pub fn planes(e: &Engine, hist: &History, out: &mut [i16]) {
     let me = e.current_player();
     let tiles = &e.s.map.tiles;
     let cells = tiles.len();
@@ -219,6 +376,8 @@ pub fn planes(e: &Engine, out: &mut [i16]) {
         }
         out[2 * cells + i] = chebyshev_near(side, i, 2).filter(|&j| orphan[j]).count() as i16;
     }
+    step2_planes(e, hist, &mut out[STEP1_PLANES * cells..(STEP1_PLANES + STEP2_PLANES) * cells]);
+    crate::effects::threat(e, &mut out[(STEP1_PLANES + STEP2_PLANES) * cells..]);
 }
 
 /// The labels of the player to move: the opponent's hidden numbers (`LABEL_GLOBALS`) and what is under the fog

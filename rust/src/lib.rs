@@ -1,5 +1,6 @@
 //! `polybot_core`: polybot's game-side work in Rust. Python keeps only the networks and their training.
 
+pub mod effects;
 pub mod extras;
 pub mod maps;
 pub mod pool;
@@ -24,6 +25,7 @@ fn polybot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LABEL_GLOBALS", extras::LABEL_GLOBALS)?;
     m.add("LABEL_PLANES", extras::LABEL_PLANES)?;
     m.add("FUTURE", extras::FUTURE)?;
+    m.add("EFFECTS", effects::EFFECTS)?;
     m.add_function(wrap_pyfunction!(tech_width, m)?)?;
     Ok(())
 }

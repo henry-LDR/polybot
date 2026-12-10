@@ -879,6 +879,39 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
   over a game the bonuses add up to a constant and cannot change which strategy is best; the value's targets stay
   the plain result. The weight fades to 0 over the first 20 updates (`--score-coef`, `--score-fade`).
 
+**Step 2, built (10 December; on with `python -m polybot.pipeline --step2`, which also does everything in step 1):**
+- Globals (items 17 and 18): next turn's income, stars after it, cities, units, and free unit slots across all cities.
+- Each move now carries its price in stars into the policy (item 17): train, build, research and upgrade moves. The
+  research price already follows the number of cities and Literacy, so it is the tech's real price this turn.
+- Tile planes (items 18, 21, 22 and 23): the population a seen city still needs to level up; free unit slots in my
+  cities; a seen city with another player's unit on it (siege); the defence bonus my unit would get on each explored
+  tile (10, 15 with the terrain's defence tech or in my city, 40 behind my city wall, as the engine's own rule); the
+  defence bonus of each visible enemy unit (which also shows Fortify and poison); attack, defence, movement, range
+  and maximum health of each visible unit; where enemy units stood at the start of my last two turns; and (item 19)
+  the travel cost from my nearest unit to every tile (a step costs 1, or 2 onto a forest or mountain without a road,
+  each unit entering only terrain it may; unexplored tiles count as cost 1).
+- A step-1 network grows into a step-2 one with the new inputs switched off and the price layer at zero, so it plays
+  exactly as before until training changes it (tests/test_extras.py); step-1 networks read only the step-1 part of
+  the same arrays.
+- Not yet: one shared tech embedding with tech effects (20), unit embeddings built from
+  stats for train-unit moves (the rest of 22), and level-up reward embeddings (the rest of 18).
+
+**Step 3, built (10 December; on with `python -m polybot.pipeline --step3`, which also does steps 1 and 2):**
+- Move effects (item 26, rust/src/effects.rs): every offered move is applied to a copy of the game, and the policy
+  gets 13 numbers for it: the change in stars, next turn's income, my score and the opponent's score; enemy units
+  killed or converted and my units lost; damage dealt and taken; tiles explored; and the change in my cities, their
+  population and their levels; plus how many enemy units could attack the moved unit's tile next turn. Only units
+  the mover can see count. Examining ruins is the one random move in the rules, so it gets no preview (nor do ending
+  the turn and resigning).
+- Threat and reach maps (item 27), six tile planes from the units the mover can see: how many enemy units could
+  attack each tile next turn after moving, and the strongest of them; how many of my units could attack each tile
+  this turn; enemy zone of control; what enemy units can see; and the travel cost from the nearest enemy unit.
+- A step-2 network grows into a step-3 one with all of this switched off at first (tests/test_extras.py).
+- Cost: positions carry about 130 moves each in AI games and 90 in human ones, and road builds make the engine
+  recompute every route, so the previews take about 2 ms per position: on 2 threads the stream makes about 500
+  positions a second instead of about 1,600, below what a T4 trains on. A road with no road, route, city or port
+  next to it shows only its price, since it cannot join anything the bot could foresee.
+
 **Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
 units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer
 GPUs), Rust threads on every core, and checkpoints, logs and the built Rust module on Google Drive.

@@ -11,7 +11,8 @@ Stages (each in its own folder under --out; arm C's recipe, the bake-off winner)
 4. arena:  the clones and the PPO networks against Crazy, and the PPO networks against each other.
 With --step1, both imitation stages use the step-1 inputs and guessing outputs (polybot.extras), random board
 rotations, and train the value only at the first decision of each turn; the AI stage starts with fog pretraining on
-freshly generated maps.
+freshly generated maps. --step2 does the same with the step-2 inputs added (economy and city numbers, defence
+bonuses, unit stats, enemy memory, and each move's price); --step3 adds each move's effects and threat maps.
 Every evaluation of every stage includes a benchmark against the built-in Crazy AI. A stage with a DONE file is
 skipped; an unfinished one resumes from its last checkpoint, so after an interruption run the same command again.
 """
@@ -32,12 +33,13 @@ def stage_cmds(a) -> list[tuple[str, list[str]]]:
     o = a.out
     common = ["--games-dir", a.games_dir, "--workers", str(a.workers), "--bench-seeds", str(a.bench_seeds),
               "--max-steps", str(a.max_steps), "--final-bench-seeds", str(a.final_bench_seeds)]
-    if a.step1:
-        common += ["--extras", "--rotate", "--value-starts"]
+    step = 3 if a.step3 else 2 if a.step2 else 1 if a.step1 else 0
+    if step:
+        common += ["--extras", str(step), "--rotate", "--value-starts"]
     return [
         ("ai", py + ["polybot.imitate", "--nets", a.nets, "--out", f"{o}/ai", "--ai-games", str(a.ai_games),
                      "--val-ai", str(a.val_ai), "--epochs", "1", "--patience", "0", "--eval-every",
-                     str(a.eval_every)] + common + (["--maps", str(a.map_steps)] if a.step1 else [])),
+                     str(a.eval_every)] + common + (["--maps", str(a.map_steps)] if step else [])),
         ("human", py + ["polybot.imitate", "--nets", a.nets, "--out", f"{o}/human", "--human", "es_train",
                         "--val", "es_val", "--init", f"{o}/ai", "--init-which", "last", "--epochs",
                         str(a.human_epochs), "--patience", "3", "--eval-every", str(a.eval_every),
@@ -46,7 +48,7 @@ def stage_cmds(a) -> list[tuple[str, list[str]]]:
                       "--init", f"{o}/human", "--out", f"{o}/ppo", "--updates", str(a.ppo_updates),
                       "--games", str(a.ppo_games), "--workers", str(a.workers), "--bench-seeds", str(a.bench_seeds),
                       "--final-bench-seeds", str(a.final_bench_seeds)]
-                + (["--score-coef", "0.1"] if a.step1 else [])),
+                + (["--score-coef", "0.1"] if step else [])),
         ("arena", py + ["polybot.pipeline", "--arena-only", "--nets", a.nets, "--out", o, "--workers",
                         str(a.workers), "--arena-seeds", str(a.arena_seeds)]),
     ]
@@ -131,6 +133,11 @@ def main(argv=None):
     ap.add_argument("--stages", default="ai,human,ppo,arena")
     ap.add_argument("--step1", action="store_true",
                     help="step 1 of the design doc: new inputs and guessing outputs, rotations, value at turn starts")
+    ap.add_argument("--step2", action="store_true",
+                    help="--step1 plus the step-2 inputs: economy and city numbers, defence bonuses, unit stats, "
+                         "enemy memory, move prices")
+    ap.add_argument("--step3", action="store_true",
+                    help="--step2 plus step 3: each move's effects and the threat and reach maps")
     ap.add_argument("--map-steps", type=int, default=2000,
                     help="with --step1: batches of fog pretraining on generated maps before the AI games")
     ap.add_argument("--status", action="store_true")

@@ -52,7 +52,7 @@ def policy(model, views, offsets, rows, device, dtype, sample: bool):
     tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(views, offsets, rows, idx, device)
     xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
     with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
-        x, g = features(tiles, scalars, players, tech, None, xg, xp)
+        x, g = features(tiles, scalars, players, tech, None, xg, xp, version=model.cfg.extras)
         logits, value = model(x, g, moves, move_pos)
     logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
     logp = segment_log_softmax(logits, move_pos, n)
@@ -148,6 +148,7 @@ def play_round(learners, args, device, rng: random.Random, seed_base: int):
     import polybot_core as core
 
     extras = any(l.model.cfg.extras for l in learners)
+    effects = any(l.model.cfg.extras >= 3 for l in learners)
     kw = {"extras": True} if extras else {}
     pool = core.Pool(games, slots=len(games), max_turns=args.max_turns, action_limit=args.action_limit,
                      workers=args.workers, **kw)
@@ -164,6 +165,8 @@ def play_round(learners, args, device, rng: random.Random, seed_base: int):
             views = (tiles, scalars, players, tech)
             if extras:
                 views += pool.extras(net)
+            if effects:  # each move's effects, as extra columns (polybot.extras); older networks ignore them
+                rows = np.concatenate([rows, pool.effects(net).astype(rows.dtype)], axis=1)
             kind = nets[net]
             if kind[0] == "L":
                 l = learners[kind[1]]
@@ -257,7 +260,7 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
             m = len(idx)
             xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
             with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
-                x, g = features(t, s, p, te, None, xg, xp)
+                x, g = features(t, s, p, te, None, xg, xp, version=model.cfg.extras)
                 logits, value = model(x, g, moves, move_pos)
             logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
             logp = segment_log_softmax(logits, move_pos, m)

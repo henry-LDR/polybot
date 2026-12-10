@@ -38,8 +38,8 @@ def forward(model, cfg, b, dtype, device):
     """The network's outputs on batch `b`: (logits, value, guessing outputs or None)."""
     xg, xp = (b.extra["globals"], b.extra["planes"]) if cfg.extras else (None, None)
     with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
-        x, g = features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp)
-        out = model(x, g, b.moves, b.move_pos, aux=cfg.extras)
+        x, g = features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp, version=cfg.extras)
+        out = model(x, g, b.moves, b.move_pos, aux=bool(cfg.extras))
     return out if cfg.extras else (*out, None)
 
 
@@ -143,7 +143,8 @@ class Learner:
     def fog_step(self, mb: dict) -> dict:
         """One step of fog pretraining on generated maps (item 9): only the fog output's losses."""
         with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
-            x, g = features(mb["tiles"], mb["scalars"], mb["players"], mb["tech"], None, mb["globals"], mb["planes"])
+            x, g = features(mb["tiles"], mb["scalars"], mb["players"], mb["tech"], None, mb["globals"], mb["planes"],
+                            version=self.cfg.extras)
             fog = self.model.fog(x, g)
         ls = ex.fog_losses(fog, mb["label_planes"])
         loss = sum(ls.values())
@@ -211,8 +212,8 @@ def main(argv=None):
     ap.add_argument("--save-every-min", type=float, default=10, help="checkpoint at least this often")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--precision", choices=["auto", "fp32", "bf16", "fp16"], default="auto")
-    ap.add_argument("--extras", action="store_true",
-                    help="step 1: score history, map type and village rules as inputs; guessing outputs")
+    ap.add_argument("--extras", type=int, nargs="?", const=1, default=0,
+                    help="extra inputs and guessing outputs: 1 (or the flag alone) step 1; 2 steps 1 and 2; 3 steps 1-3")
     ap.add_argument("--aux-coef", type=float, default=0.1, help="weight of each guessing output's loss")
     ap.add_argument("--value-starts", action="store_true",
                     help="train the value only on each turn's first decision (needs --extras)")
@@ -252,7 +253,8 @@ def main(argv=None):
         games_h = val_human if full else quick if val_human else []
         games_a = val_ai
         return lambda: data.iterate(human=games_h, ai=games_a, batch_size=512, shuffle=False, buffer=8192,
-                                    workers=args.workers, pin=device.type == "cuda", extras=args.extras)
+                                    workers=args.workers, pin=device.type == "cuda", extras=args.extras,
+                                    effects=args.extras >= 3)
 
     def agents(ls):
         return {l.name: Agent(None, device, model=l.model, name=l.name) for l in ls}
@@ -334,7 +336,8 @@ def main(argv=None):
             if args.ai_games else []
         st: dict = {}
         for b in data.iterate(human=human, ai=ai, batch_size=args.batch, seed=seed, buffer=args.buffer,
-                              workers=args.workers, pin=device.type == "cuda", stats=st, extras=args.extras):
+                              workers=args.workers, pin=device.type == "cuda", stats=st, extras=args.extras,
+                              effects=args.extras >= 3):
             b = b.to(device)
             if args.rotate:
                 b = ex.rotate(b, int(torch.randint(4, (1,), generator=rot)))

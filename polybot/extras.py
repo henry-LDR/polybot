@@ -19,8 +19,44 @@ from polybot.encoding import _one_hot
 
 HISTORY = 5
 MAP_TYPES = 7  # 0 none, 1 dryland, 2 lakes, 3 continents, 4 archipelago, 5 water world, 6 pangea
-EXTRA_TILE_CHANNELS = 3
-EXTRA_GLOBAL_DIM = MAP_TYPES + 4 * HISTORY + 3 * (HISTORY - 1)
+# step 1 (version 1): the first STEP1_* raw values; step 2 (version 2) adds the rest (rust/src/extras.rs)
+STEP1_GLOBALS, STEP1_PLANES = 1 + 3 * HISTORY, 3
+STEP2_GLOBALS, STEP2_PLANES = 5, 13
+EXTRA_TILE_CHANNELS = 3  # version 1
+EXTRA_GLOBAL_DIM = MAP_TYPES + 4 * HISTORY + 3 * (HISTORY - 1)  # version 1
+STEP2_GLOBAL_SCALE = (20.0, 30.0, 10.0, 15.0, 10.0)  # income, stars after income, cities, units, free unit slots
+# population to level up, free unit slots, siege, my defence bonus, enemy defence bonus, attack, defence, movement,
+# range, maximum health, enemies a turn ago, enemies two turns ago, 1 + travel cost from my nearest unit (0: none)
+STEP2_PLANE_SCALE = (5.0, 3.0, 1.0, 10.0, 10.0, 25.0, 25.0, 3.0, 3.0, 200.0, 1.0, 1.0, 10.0)  # unit stats in tenths
+# step 3 (version 3, rust/src/effects.rs): enemies that could hit the tile next turn, the strongest of them, my units
+# that could hit it this turn, enemy zone of control, enemy sight, 1 + travel cost from the nearest enemy unit
+STEP3_PLANES = 6
+STEP3_PLANE_SCALE = (2.0, 25.0, 2.0, 1.0, 1.0, 10.0)
+# move effects, as extra columns of each move after the first MOVE_FIELDS: change in stars, income, my score, the
+# opponent's score; enemy units killed, my units lost; damage dealt and taken; tiles explored; change in my cities,
+# their population, their levels; enemies that could hit the moved unit's tile next turn
+MOVE_FIELDS, EFFECTS = 6, 13
+EFFECT_SCALE = (10.0, 5.0, 100.0, 100.0, 1.0, 1.0, 50.0, 50.0, 5.0, 1.0, 2.0, 1.0, 2.0)
+
+
+def extra_dims(version: int) -> tuple[int, int]:
+    """(tile channels, global features) the extra inputs of `version` add (0: none, 1: step 1, 2: steps 1 and 2)."""
+    if version <= 0:
+        return 0, 0
+    tiles, globals_ = EXTRA_TILE_CHANNELS, EXTRA_GLOBAL_DIM
+    if version >= 2:
+        tiles, globals_ = tiles + STEP2_PLANES, globals_ + STEP2_GLOBALS
+    if version >= 3:
+        tiles += STEP3_PLANES
+    return tiles, globals_
+
+
+def encode_effects(moves: torch.Tensor) -> torch.Tensor:
+    """The move-effect columns of `moves` ([M, MOVE_FIELDS + EFFECTS]) as features [M, EFFECTS]."""
+    if moves.shape[1] < MOVE_FIELDS + EFFECTS:
+        raise ValueError("this network needs each move's effects: make the stream or pool with effects (step 3)")
+    fx = moves[:, MOVE_FIELDS:MOVE_FIELDS + EFFECTS].float()
+    return (fx / torch.tensor(EFFECT_SCALE, device=moves.device)).clamp(-4.0, 4.0)
 
 # label scales: the guessing outputs predict label / scale
 OPP_SCALE = torch.tensor([20.0, 10.0, 30.0, 15.0, 60.0, 30.0, 5000.0])
@@ -28,8 +64,9 @@ FUTURE_SCALE = torch.tensor([2000.0, 10.0, 30.0])
 FOG_HEADS = (5, 7, 10)  # city kind (none, village, enemy city, enemy capital, other), terrain, resource
 
 
-def encode_extra(xg: torch.Tensor, xp: torch.Tensor, dtype=torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
-    """Raw extra inputs -> (tile features [B, 3, S, S], global features [B, EXTRA_GLOBAL_DIM])."""
+def encode_extra(xg: torch.Tensor, xp: torch.Tensor, dtype=torch.float32, version: int = 1
+                 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Raw extra inputs -> (tile features [B, C, S, S], global features [B, G]), (C, G) = extra_dims(version)."""
     b, _, cells = xp.shape
     side = int(round(cells ** 0.5))
     p = xp.float()
@@ -44,6 +81,16 @@ def encode_extra(xg: torch.Tensor, xp: torch.Tensor, dtype=torch.float32) -> tup
     d_hidden = torch.where(known[:, :-1] & known[:, 1:], (hidden[:, :-1] - hidden[:, 1:]) / 500.0, 0.0)
     feats = [maps, mine.clamp(min=0) / 5000.0, theirs.clamp(min=0) / 5000.0, known.float(), d_mine, d_theirs,
              hidden / 2000.0, d_hidden]
+    if version >= 2:
+        s2 = xg[:, STEP1_GLOBALS:STEP1_GLOBALS + STEP2_GLOBALS].float().clamp(min=0)
+        feats.append(s2 / torch.tensor(STEP2_GLOBAL_SCALE, device=xg.device))
+        p2 = p[:, STEP1_PLANES:STEP1_PLANES + STEP2_PLANES].clamp(min=0)
+        p2 = p2 / torch.tensor(STEP2_PLANE_SCALE, device=xp.device)[None, :, None]
+        tiles = torch.cat([tiles, p2.view(b, STEP2_PLANES, side, side)], dim=1)
+    if version >= 3:
+        s = STEP1_PLANES + STEP2_PLANES
+        p3 = p[:, s:s + STEP3_PLANES].clamp(min=0) / torch.tensor(STEP3_PLANE_SCALE, device=xp.device)[None, :, None]
+        tiles = torch.cat([tiles, p3.view(b, STEP3_PLANES, side, side)], dim=1)
     return tiles.to(dtype), torch.cat([f.to(dtype) for f in feats], dim=1)
 
 

@@ -80,7 +80,7 @@ fn one_map(seed: i64, side: u16, tw: usize) -> Option<Map> {
     let mut hist = History::default();
     hist.update(&e);
     hist.globals(&e, &mut m.globals);
-    extras::planes(&e, &mut m.planes);
+    extras::planes(&e, &hist, &mut m.planes);
     let mut unused = [0; LABEL_GLOBALS];
     extras::labels(&e, &mut unused, &mut m.labels);
     Some(m)

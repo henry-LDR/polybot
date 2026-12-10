@@ -71,7 +71,7 @@ class Agent:
         self.rating_conditioned = rating_conditioned
         self.rating = (rating - RATING_MEAN) / RATING_SCALE
         self.dtype = amp_dtype(device)
-        self.extras = bool(getattr(model.cfg, "extras", False))  # needs the step-1 inputs (views of 6 arrays)
+        self.extras = int(getattr(model.cfg, "extras", 0))  # version of the extra inputs it needs (views of 6 arrays)
 
     @torch.no_grad()
     def act(self, views, offsets, rows, slots: np.ndarray, rng: np.random.Generator | None = None):
@@ -85,7 +85,7 @@ class Agent:
         if self.extras and xg is None:
             raise ValueError(f"{self.name} needs the step-1 inputs: play it on a pool made with extras=True")
         with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
-            x, g = features(tiles, scalars, players, tech, rating, xg, xp)
+            x, g = features(tiles, scalars, players, tech, rating, xg, xp, version=self.extras)
             logits, value = self.model(x, g, moves, move_pos)
         logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
         n = len(slots)

@@ -35,7 +35,9 @@ class ModelConfig:
     opponents: int = 16
     attention: int = 0  # attention layers over the tiles, spread evenly between the residual blocks
     heads: int = 4
-    extras: bool = False  # step-1 inputs (counted in tile_channels and global_dim) and guessing outputs
+    extras: int = 0  # extra inputs (counted in tile_channels and global_dim) and guessing outputs: 0 none, 1 step 1,
+    # 2 steps 1 and 2 (which also gives the policy each move's price), 3 steps 1-3 (and each move's effects, as extra
+    # columns of the moves); True from older checkpoints means 1
 
 
 class GlobalPoolBias(nn.Module):
@@ -132,6 +134,16 @@ class PolicyValueNet(nn.Module):
         self.option_emb = nn.Embedding(cfg.options, c)
         self.opp_emb = nn.Embedding(cfg.opponents, c)
         self.no_tile = nn.Parameter(torch.zeros(c))  # stands in for "no source/target tile"
+        if cfg.extras >= 2:  # each move's price in stars (item 17), and whether it has one
+            self.price_fc = nn.Linear(2, c)
+            nn.init.zeros_(self.price_fc.weight)  # starts as a no-op, so a network grown from step 1 plays the same
+            nn.init.zeros_(self.price_fc.bias)
+        if cfg.extras >= 3:  # what each move does (item 26; polybot.extras.encode_effects), also starting as a no-op
+            from polybot.extras import EFFECTS
+
+            self.effect_fc = nn.Linear(EFFECTS, c)
+            nn.init.zeros_(self.effect_fc.weight)
+            nn.init.zeros_(self.effect_fc.bias)
         self.policy_mlp = nn.Sequential(nn.Linear(4 * c, c), nn.ReLU(), nn.Linear(c, 1))
         # value head
         self.value_mlp = nn.Sequential(nn.Linear(2 * c, c), nn.ReLU(), nn.Linear(c, 1))
@@ -168,8 +180,16 @@ class PolicyValueNet(nn.Module):
         kind = moves[:, 0].clamp(0, self.cfg.kinds - 1)
         option = (moves[:, 3] + 1).clamp(0, self.cfg.options - 1)
         opp = (moves[:, 4] + 1).clamp(0, self.cfg.opponents - 1)
+        what = self.kind_emb(kind) + self.option_emb(option) + self.opp_emb(opp)
+        if self.cfg.extras >= 2:
+            price = moves[:, 5]
+            what = what + self.price_fc(torch.stack([price.clamp(min=0) / 10.0, (price >= 0).float()], 1).to(what.dtype))
+        if self.cfg.extras >= 3:
+            from polybot.extras import encode_effects
+
+            what = what + self.effect_fc(encode_effects(moves).to(what.dtype))
         move_feat = torch.cat(
-            [at(moves[:, 1]), at(moves[:, 2]), self.kind_emb(kind) + self.option_emb(option) + self.opp_emb(opp),
+            [at(moves[:, 1]), at(moves[:, 2]), what,
              self.global_to_move(pooled, move_pos, c)],
             dim=1,
         )

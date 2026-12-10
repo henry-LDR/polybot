@@ -3,6 +3,7 @@
 //! measures each game as it goes; Python only runs the networks: `observe(net)` hands over every position waiting on
 //! that network, `act` plays the chosen rows.
 
+use crate::effects::{self, EFFECTS};
 use crate::extras::{self, History, EXTRA_GLOBALS, EXTRA_PLANES};
 use crate::stats::GameStats;
 use crate::view::{self, Row, MAX_SEATS, MOVE_FIELDS, PLAYER_FIELDS, SCALAR_FIELDS, TILE_PLANES};
@@ -385,10 +386,32 @@ impl Inner {
                 .for_each(|((g, p), slot)| {
                     let e = slot.game.as_ref().expect("a waiting slot has a game");
                     slot.hist.globals(e, g);
-                    extras::planes(e, p);
+                    extras::planes(e, &slot.hist, p);
                 })
         });
         (g, p)
+    }
+
+    /// Step 3: the effects of every row `waiting(net)` returns, in the same order (`EFFECTS` each).
+    fn effects(&mut self, net: u16) -> Vec<i16> {
+        let mut targets: Vec<&mut Slot> = self.slots.iter_mut().filter(|s| s.waiting_on() == Some(net)).collect();
+        let per: Vec<Vec<[i16; EFFECTS]>> = self.threads.install(|| {
+            targets
+                .par_iter_mut()
+                .map(|slot| {
+                    let e = slot.game.as_ref().expect("a waiting slot has a game");
+                    let cells = e.s.map.tiles.len();
+                    let mut threat = vec![0i16; effects::THREAT_PLANES * cells];
+                    effects::threat(e, &mut threat);
+                    let offer: Vec<(view::Row, Option<Command>)> =
+                        slot.rows.iter().copied().zip(slot.commands.iter().copied()).collect();
+                    let mut out = Vec::with_capacity(offer.len());
+                    effects::effects(e, &offer, &threat, &mut out);
+                    out
+                })
+                .collect()
+        });
+        per.into_iter().flatten().flatten().collect()
     }
 
     fn act(&mut self, work: &[Option<(i64, f32, f32)>]) -> usize {
@@ -546,6 +569,16 @@ impl Pool {
             PyArray1::from_vec(py, gl).reshape([k, EXTRA_GLOBALS])?,
             PyArray1::from_vec(py, pl).reshape([k, EXTRA_PLANES, cells])?,
         ))
+    }
+
+    /// Step 3: the effects (see `effects.rs`) of the rows `observe(net)` returns, in the same order, as
+    /// `[rows, EFFECTS]`. Call it before `act`.
+    fn effects<'py>(&self, py: Python<'py>, net: u16) -> PyResult<Bound<'py, numpy::PyArray2<i16>>> {
+        let mut g = locked(self)?;
+        let inner = &mut *g;
+        let fx = py.allow_threads(|| inner.effects(net));
+        let m = fx.len() / EFFECTS;
+        PyArray1::from_vec(py, fx).reshape([m, EFFECTS])
     }
 
     /// Play row `picks[i]` (an index into that position's own rows) in slot `slots[i]`; `logp` and `value` are kept
