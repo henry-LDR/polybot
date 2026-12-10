@@ -2,6 +2,7 @@
 
 pub mod effects;
 pub mod extras;
+pub mod search;
 pub mod maps;
 pub mod pool;
 pub mod replay;
@@ -15,6 +16,7 @@ fn polybot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pool::Pool>()?;
     m.add_class::<replay::Stream>()?;
     m.add_class::<maps::Maps>()?;
+    m.add_class::<search::Lines>()?;
     m.add("RULES", view::RULES)?;
     m.add("TILE_PLANES", view::TILE_PLANES)?;
     m.add("RESIGN", view::RESIGN)?;
@@ -26,6 +28,17 @@ fn polybot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LABEL_PLANES", extras::LABEL_PLANES)?;
     m.add("FUTURE", extras::FUTURE)?;
     m.add("EFFECTS", effects::EFFECTS)?;
+    for (name, v) in [
+        ("LIVE", search::LIVE),
+        ("ENDED", search::ENDED),
+        ("REVEAL", search::REVEAL),
+        ("CAP", search::CAP),
+        ("WON", search::WON),
+        ("LOST", search::LOST),
+        ("FAILED", search::FAILED),
+    ] {
+        m.add(format!("LINE_{name}").as_str(), v)?;
+    }
     m.add_function(wrap_pyfunction!(tech_width, m)?)?;
     Ok(())
 }

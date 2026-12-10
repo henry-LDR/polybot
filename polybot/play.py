@@ -35,7 +35,10 @@ def play(games, agents, slots: int = 512, max_turns: int = 60, action_limit: int
                 views += pool.extras(k)
             if getattr(agents[k], "extras", 0) >= 3:  # each move's effects, as extra columns (polybot.extras)
                 rows = np.concatenate([rows, pool.effects(k).astype(rows.dtype)], axis=1)
-            pick, value = agents[k].act(views, offsets, rows, np.arange(len(ids)))
+            if hasattr(agents[k], "act_pool"):  # searches on copies of the pool's games (polybot.search)
+                pick, value = agents[k].act_pool(pool, k, views, offsets, rows, len(ids))
+            else:
+                pick, value = agents[k].act(views, offsets, rows, np.arange(len(ids)))
             pool.act(ids.tolist(), pick.tolist(), None, value.astype(np.float32).tolist() if record else None)
         out.extend(pool.finished())
         if progress and time.time() - last > progress:

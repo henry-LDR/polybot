@@ -4,6 +4,7 @@
 //! that network, `act` plays the chosen rows.
 
 use crate::effects::{self, EFFECTS};
+use crate::search;
 use crate::extras::{self, History, EXTRA_GLOBALS, EXTRA_PLANES};
 use crate::stats::GameStats;
 use crate::view::{self, Row, MAX_SEATS, MOVE_FIELDS, PLAYER_FIELDS, SCALAR_FIELDS, TILE_PLANES};
@@ -289,7 +290,7 @@ struct Inner {
     collected: usize,
     done: Vec<Record>,
     cfg: Cfg,
-    threads: rayon::ThreadPool,
+    threads: std::sync::Arc<rayon::ThreadPool>,
     tech_width: usize,
 }
 
@@ -489,7 +490,7 @@ impl Pool {
             collected: 0,
             done: Vec::new(),
             cfg: Cfg { side, mode, max_turns, action_limit, record, extras },
-            threads,
+            threads: std::sync::Arc::new(threads),
             tech_width: view::tech_width(),
         };
         py.allow_threads(|| inner.refill());
@@ -569,6 +570,49 @@ impl Pool {
             PyArray1::from_vec(py, gl).reshape([k, EXTRA_GLOBALS])?,
             PyArray1::from_vec(py, pl).reshape([k, EXTRA_PLANES, cells])?,
         ))
+    }
+
+    /// Search inside the turn (see `search.rs`): copy each position `observe(net)` returns into one line per row in
+    /// `firsts[i]` (rows of position `i`), play that first move on each copy, and return the lines. The pool itself
+    /// does not change.
+    #[pyo3(signature = (net, firsts, max_steps=8))]
+    fn fork(&self, py: Python<'_>, net: u16, firsts: Vec<Vec<i64>>, max_steps: u32) -> PyResult<search::Lines> {
+        let mut g = locked(self)?;
+        let inner = &mut *g;
+        let targets: Vec<&Slot> = inner.slots.iter().filter(|s| s.waiting_on() == Some(net)).collect();
+        if targets.len() != firsts.len() {
+            return Err(PyValueError::new_err(format!(
+                "{} positions wait on net {net}, not {}",
+                targets.len(),
+                firsts.len()
+            )));
+        }
+        let mut work: Vec<(search::Line, Row, Option<Command>)> = Vec::new();
+        for (i, (slot, picks)) in targets.iter().zip(&firsts).enumerate() {
+            let e = slot.game.as_ref().expect("a waiting slot has a game");
+            for &p in picks {
+                if p < 0 || p as usize >= slot.rows.len() {
+                    return Err(PyValueError::new_err(format!("first move {p} out of range for position {i}")));
+                }
+                let line = search::Line::new(i as u32, e.clone(), slot.hist.clone());
+                work.push((line, slot.rows[p as usize], slot.commands[p as usize]));
+            }
+        }
+        let max_steps = max_steps.max(1);
+        let threads = inner.threads.clone();
+        py.allow_threads(|| {
+            threads.install(|| work.par_iter_mut().for_each(|(l, r, c)| l.step(r, *c, max_steps)));
+        });
+        Ok(search::Lines {
+            inner: Mutex::new(search::LinesInner {
+                lines: work.into_iter().map(|(l, _, _)| l).collect(),
+                max_steps,
+                threads,
+                side: usize::from(inner.cfg.side),
+                tech_width: inner.tech_width,
+                extras: inner.cfg.extras,
+            }),
+        })
     }
 
     /// Step 3: the effects (see `effects.rs`) of the rows `observe(net)` returns, in the same order, as

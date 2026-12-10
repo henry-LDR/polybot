@@ -161,6 +161,11 @@ class PolicyValueNet(nn.Module):
                 x = self.attn[layer[i]](x)
         return F.relu(self.trunk_norm(x))
 
+    def value_only(self, tiles, globals_):
+        """The value logit alone: [B]."""
+        x = self.trunk(tiles, globals_)
+        return self.value_mlp(torch.cat([x.mean(dim=(2, 3)), x.amax(dim=(2, 3))], dim=1)).squeeze(1)
+
     def fog(self, tiles, globals_):
         """The fog output alone: [B, AUX_FOG, S*S]."""
         return self.aux_fog(self.trunk(tiles, globals_)).flatten(2)

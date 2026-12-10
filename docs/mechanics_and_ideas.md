@@ -912,6 +912,30 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
   positions a second instead of about 1,600, below what a T4 trains on. A road with no road, route, city or port
   next to it shows only its price, since it cannot join anything the bot could foresee.
 
+**Search inside the turn, built (item 28, 10 December; `polybot.search.Searcher`, rust/src/search.rs):**
+- Before each move, the policy's best few moves are tried on copies of the game, and each copy is played on with
+  the policy's own best moves. The value scores where each line stops, and the bot plays the first move of the best
+  line, but only if it beats the policy's own line by a margin.
+- Kept honest: the copies hold the whole truth, so a line stops before any move that would show the mover something
+  new (a tile explored, an enemy unit coming into view, a tribe met) and before examining ruins, whose reward is
+  random. Lines are scored from the mover's own view. A first move that would itself reveal something gets the
+  value of the position as it is.
+- First result, with the released C-ppo20 against Crazy, 50 games each (stderr about 0.06):
+
+  | Setting | Score | Decisions changed |
+  |---|---|---|
+  | no search | 0.78 | |
+  | 6 candidates, 8 moves deep, margin 0.01 | 0.58 | 20% |
+  | 4 candidates, 4 deep, margin 0.03 | 0.67 | 8% |
+  | 3 candidates, to the end of the turn, margin 0.05 | 0.76 | 1.8% |
+  | 6 candidates, to the end of the turn, margin 0.10 | 0.76 | 0.6% |
+
+  The more often the search overrides the policy, the worse the bot plays: the value head (validation loss about
+  0.9–1.0, worse than always guessing 50%) cannot yet tell good lines from bad ones, and taking the best of several
+  noisy scores mostly picks noise. This is the caveat above (the value has to be good first). Try again with the
+  step-1 networks, whose value is trained on turn starts, before building expert iteration on it.
+- Cost: on 8 local threads, 50 games take about 4 minutes without search and 9 to 25 minutes with it.
+
 **Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
 units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer
 GPUs), Rust threads on every core, and checkpoints, logs and the built Rust module on Google Drive.

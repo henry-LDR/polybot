@@ -73,11 +73,18 @@ class Agent:
         self.dtype = amp_dtype(device)
         self.extras = int(getattr(model.cfg, "extras", 0))  # version of the extra inputs it needs (views of 6 arrays)
 
+    def _inputs(self, views, slots: np.ndarray):
+        tiles, scalars, players, tech = (torch.from_numpy(np.ascontiguousarray(a[slots])).to(self.device)
+                                         for a in views[:4])
+        rating = torch.full((len(slots),), self.rating, device=self.device) if self.rating_conditioned else None
+        xg, xp = raw_extras(views, slots, self.device) if self.extras else (None, None)
+        if self.extras and xg is None:
+            raise ValueError(f"{self.name} needs the step-1 inputs: play it on a pool made with extras=True")
+        return features(tiles, scalars, players.int(), tech, rating, xg, xp, version=self.extras)
+
     @torch.no_grad()
-    def act(self, views, offsets, rows, slots: np.ndarray, rng: np.random.Generator | None = None):
-        """Row index (within each slot's own list) for every slot in `slots`; also the value estimates."""
-        if len(slots) == 0:
-            return np.zeros(0, np.int64), np.zeros(0, np.float32)
+    def scores(self, views, offsets, rows, slots: np.ndarray):
+        """(move logits with Resign at -1e4, each move's position, each position's first move, win chances)."""
         tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(
             views, offsets, rows, slots, self.device)
         rating = torch.full((len(slots),), self.rating, device=self.device) if self.rating_conditioned else None
@@ -88,6 +95,23 @@ class Agent:
             x, g = features(tiles, scalars, players, tech, rating, xg, xp, version=self.extras)
             logits, value = self.model(x, g, moves, move_pos)
         logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
+        return logits, move_pos, flat_start, torch.sigmoid(value.float())
+
+    @torch.no_grad()
+    def values(self, views, slots: np.ndarray) -> np.ndarray:
+        """Win chances of the positions `slots` from the mover's side, from the value alone."""
+        if len(slots) == 0:
+            return np.zeros(0, np.float32)
+        with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
+            x, g = self._inputs(views, slots)
+            return torch.sigmoid(self.model.value_only(x, g).float()).cpu().numpy()
+
+    @torch.no_grad()
+    def act(self, views, offsets, rows, slots: np.ndarray, rng: np.random.Generator | None = None):
+        """Row index (within each slot's own list) for every slot in `slots`; also the value estimates."""
+        if len(slots) == 0:
+            return np.zeros(0, np.int64), np.zeros(0, np.float32)
+        logits, move_pos, flat_start, value = self.scores(views, offsets, rows, slots)
         n = len(slots)
         if self.temperature <= 0:
             best = torch.full((n,), float("-inf"), device=self.device).scatter_reduce(
@@ -109,4 +133,4 @@ class Agent:
             first = torch.full((n,), len(score), device=self.device, dtype=torch.long).scatter_reduce(
                 0, move_pos[hit], idx[hit], reduce="amin", include_self=True)
             pick = first.cpu().numpy() - flat_start
-        return pick.astype(np.int64), torch.sigmoid(value.float()).cpu().numpy()
+        return pick.astype(np.int64), value.cpu().numpy()
