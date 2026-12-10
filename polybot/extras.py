@@ -2,8 +2,9 @@
 guessing outputs, and board rotations.
 
 polybot_core computes the raw numbers (rust/src/extras.rs):
-- inputs: `extra_globals` [B, 11] (map type; the mover's score at the start of each of its last 5 turns, newest first;
-  the opponent's score at those times, -1 before the two met) and `extra_planes` [B, 3, S*S] (a village is possible
+- inputs: `extra_globals` [B, 16] (map type; the mover's score at the start of each of its last 5 turns, newest first;
+  the opponent's score at those times, -1 before the two met; the part of the opponent's score the mover cannot
+  explain from its seen units, territory, cities and buildings, 0 before they met) and `extra_planes` [B, 3, S*S] (a village is possible
   here; the enemy capital is possible here; seen resources nearby with no city seen within 2 tiles of them);
 - labels: `label_globals` [B, 7] (the opponent's techs, cities, city levels, units, army value, stars, score),
   `label_planes` [B, 3, S*S] (under the fog: city kind, terrain, resource; -1 on explored tiles), `future` [B, 3]
@@ -19,7 +20,7 @@ from polybot.encoding import _one_hot
 HISTORY = 5
 MAP_TYPES = 7  # 0 none, 1 dryland, 2 lakes, 3 continents, 4 archipelago, 5 water world, 6 pangea
 EXTRA_TILE_CHANNELS = 3
-EXTRA_GLOBAL_DIM = MAP_TYPES + HISTORY + HISTORY + HISTORY + 2 * (HISTORY - 1)
+EXTRA_GLOBAL_DIM = MAP_TYPES + 4 * HISTORY + 3 * (HISTORY - 1)
 
 # label scales: the guessing outputs predict label / scale
 OPP_SCALE = torch.tensor([20.0, 10.0, 30.0, 15.0, 60.0, 30.0, 5000.0])
@@ -39,7 +40,10 @@ def encode_extra(xg: torch.Tensor, xp: torch.Tensor, dtype=torch.float32) -> tup
     have, known = mine >= 0, theirs >= 0
     d_mine = torch.where(have[:, :-1] & have[:, 1:], (mine[:, :-1] - mine[:, 1:]) / 500.0, 0.0)
     d_theirs = torch.where(known[:, :-1] & known[:, 1:], (theirs[:, :-1] - theirs[:, 1:]) / 500.0, 0.0)
-    feats = [maps, mine.clamp(min=0) / 5000.0, theirs.clamp(min=0) / 5000.0, known.float(), d_mine, d_theirs]
+    hidden = torch.where(known, g[:, 1 + 2 * HISTORY:1 + 3 * HISTORY].float(), 0.0)
+    d_hidden = torch.where(known[:, :-1] & known[:, 1:], (hidden[:, :-1] - hidden[:, 1:]) / 500.0, 0.0)
+    feats = [maps, mine.clamp(min=0) / 5000.0, theirs.clamp(min=0) / 5000.0, known.float(), d_mine, d_theirs,
+             hidden / 2000.0, d_hidden]
     return tiles.to(dtype), torch.cat([f.to(dtype) for f in feats], dim=1)
 
 

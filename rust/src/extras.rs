@@ -3,7 +3,9 @@
 //!
 //! Inputs, for the player to move:
 //! - globals: the map type; the mover's score at the start of each of its last `HISTORY` turns; the opponent's score
-//!   at those times, -1 where the mover had not met it yet (items 1 and 6);
+//!   at those times, -1 where the mover had not met it yet (items 1 and 6); and the part of the opponent's score the
+//!   mover cannot explain from what it sees (its seen units, territory, cities and buildings), 0 before they met
+//!   (item 2);
 //! - tile planes, from the map generator's rules (polytopia-sim src/map) applied to what the mover has explored
 //!   (item 7): a village is possible here (not on the edge, no city, village or ruin seen within 2 tiles); the enemy
 //!   capital is possible here (see `capital_possible`); and how many seen resources within 2 tiles have no city seen
@@ -14,12 +16,13 @@
 
 use crate::view::{other_seat, CITY};
 use polytopia_sim as engine;
+use engine::rules::economy;
 use engine::{Engine, NATURE};
 
 const RUIN: i32 = 2;
 pub const HISTORY: usize = 5;
 pub const AHEAD: u32 = 5;
-pub const EXTRA_GLOBALS: usize = 1 + 2 * HISTORY;
+pub const EXTRA_GLOBALS: usize = 1 + 3 * HISTORY;
 pub const EXTRA_PLANES: usize = 3;
 /// The opponent's techs, cities, city levels, units, army value (unit costs), stars and score.
 pub const LABEL_GLOBALS: usize = 7;
@@ -34,8 +37,8 @@ pub const FUTURE: usize = 3;
 /// from.
 #[derive(Default, Clone)]
 pub struct History {
-    /// Per player id: (turn, own score, opponent's score or -1) at the start of each of its turns.
-    seen: Vec<Vec<(u32, i32, i32)>>,
+    /// Per player id: (turn, own score, opponent's score or -1, unexplained part of it) at the start of each turn.
+    seen: Vec<Vec<(u32, i32, i32, i32)>>,
     /// Per player id: (turn, [score gap, cities, income]) at the start of each of its turns.
     marks: Vec<Vec<(u32, [i32; FUTURE])>>,
     last: Option<(u32, u8)>,
@@ -47,6 +50,24 @@ fn cities_of(e: &Engine, p: u8) -> i32 {
 
 fn score_of(e: &Engine, p: u8) -> i32 {
     e.s.players.iter().find(|q| q.id == p).map_or(0, |q| q.score as i32)
+}
+
+/// The points of `opp`'s score that `me` can account for from what it sees: `opp`'s units it can see, and `opp`'s
+/// territory, cities and buildings on tiles it has explored (the rules of `stats::score_parts`). Techs and
+/// exploration stay hidden.
+pub fn explained_score(e: &Engine, me: u8, opp: u8) -> i32 {
+    let mut pts = 0;
+    for t in &e.s.map.tiles {
+        if t.owner == opp && e.is_explored(me, t.index as usize) {
+            pts += economy::TILE_VALUE + e.improvement_score(t.coordinates);
+        }
+    }
+    for u in e.s.units.iter().filter(|u| u.owner == opp) {
+        if e.visible_unit_for(u.coordinates, me).is_some_and(|v| v.id == u.id) {
+            pts += e.unit_score(u);
+        }
+    }
+    pts
 }
 
 fn knows(e: &Engine, viewer: u8, other: u8) -> bool {
@@ -70,7 +91,9 @@ impl History {
         let opp = other_seat(e, me);
         let mine = score_of(e, me);
         let theirs = score_of(e, opp);
-        self.seen[i].push((turn, mine, if knows(e, me, opp) { theirs } else { -1 }));
+        let met = knows(e, me, opp);
+        let hidden = if met { theirs - explained_score(e, me, opp) } else { 0 };
+        self.seen[i].push((turn, mine, if met { theirs } else { -1 }, hidden));
         self.marks[i].push((turn, [mine - theirs, cities_of(e, me), e.income(me)]));
         true
     }
@@ -84,12 +107,14 @@ impl History {
     /// The extra globals of the player to move (`EXTRA_GLOBALS` values).
     pub fn globals(&self, e: &Engine, out: &mut [i32]) {
         out.fill(-1);
+        out[1 + 2 * HISTORY..].fill(0);
         out[0] = e.s.settings.map_preset;
         let me = usize::from(e.current_player());
         if let Some(s) = self.seen.get(me) {
-            for (k, (_, mine, theirs)) in s.iter().rev().take(HISTORY).enumerate() {
+            for (k, (_, mine, theirs, hidden)) in s.iter().rev().take(HISTORY).enumerate() {
                 out[1 + k] = *mine;
                 out[1 + HISTORY + k] = *theirs;
+                out[1 + 2 * HISTORY + k] = *hidden;
             }
         }
     }

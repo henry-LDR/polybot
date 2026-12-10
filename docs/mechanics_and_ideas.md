@@ -852,7 +852,8 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
 
 **Step 1, built (10 December; on with `python -m polybot.pipeline --step1`):**
 - Inputs (rust/src/extras.rs, polybot/extras.py): the map type (item 6); each side's score at the start of the
-  mover's last 5 turns and the changes between them (item 1); and three tile planes from the map generator's rules
+  mover's last 5 turns and the changes between them (item 1); the part of the opponent's score the bot cannot account
+  for from its seen units, territory, cities and buildings, and how it changed (item 2); and three tile planes from the map generator's rules
   (item 7): where a village is still possible, where the enemy capital is still possible, and how many seen
   resources nearby have no city seen within 2 tiles of them (one must be hidden near).
 - The capital rule follows the generator's two paths. Dryland, lakes, archipelago and water world cut the map into a
@@ -868,8 +869,7 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
 - An older checkpoint loads into the bigger network with the new inputs switched off, so it plays exactly as before
   until training changes it (tests/test_extras.py).
 
-**Not yet:** the unexplained part of the opponent's score (item 2), the fading score reward (the rest of item 4),
-and pretraining on generated maps (item 9).
+**Not yet:** the fading score reward (the rest of item 4) and pretraining on generated maps (item 9).
 
 **Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
 units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer
