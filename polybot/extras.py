@@ -52,7 +52,12 @@ def aux_losses(aux: dict, label_globals, label_planes, future) -> dict:
     dev = label_globals.device
     opp = F.smooth_l1_loss(aux["opp"].float(), label_globals.float() / OPP_SCALE.to(dev))
     fut = F.smooth_l1_loss(aux["future"].float(), future.float() / FUTURE_SCALE.to(dev))
-    fog = aux["fog"].float()  # [B, sum(FOG_HEADS), S*S]
+    return {"opp": opp, "future": fut} | fog_losses(aux["fog"], label_planes)
+
+
+def fog_losses(fog: torch.Tensor, label_planes: torch.Tensor) -> dict:
+    """Cross-entropy of the fog output [B, sum(FOG_HEADS), S*S] on the unexplored tiles."""
+    fog = fog.float()
     lab = label_planes.long()
     out, start = {}, 0
     for name, n, plane in zip(("fog_city", "fog_terrain", "fog_resource"), FOG_HEADS, range(3)):
@@ -62,7 +67,28 @@ def aux_losses(aux: dict, label_globals, label_planes, future) -> dict:
         else:
             out[name] = fog.sum() * 0.0
         start += n
-    return {"opp": opp, "future": fut} | out
+    return out
+
+
+def map_batches(seed: int, batch: int, workers: int = 0, prefetch: int = 4):
+    """Endless batches of fresh maps with scout fog (polybot_core.Maps), made on a background thread, as dicts of
+    tensors: tiles, scalars, players, tech, globals, planes, label_planes."""
+    import queue
+    import threading
+
+    import polybot_core as core
+
+    gen = core.Maps(seed=seed, workers=workers)
+    q: queue.Queue = queue.Queue(maxsize=prefetch)
+    keys = ("tiles", "scalars", "players", "tech", "globals", "planes", "label_planes")
+
+    def work():
+        while True:
+            q.put({k: torch.from_numpy(v) for k, v in zip(keys, gen.batch(batch))})
+
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        yield q.get()
 
 
 def rotation_map(side: int, k: int, device) -> torch.Tensor:

@@ -869,7 +869,12 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
 - An older checkpoint loads into the bigger network with the new inputs switched off, so it plays exactly as before
   until training changes it (tests/test_extras.py).
 
-**Not yet:** the fading score reward (the rest of item 4) and pretraining on generated maps (item 9).
+- Pretraining on generated maps (item 9): rust/src/maps.rs makes fresh two-player maps with the simulator's
+  generator and covers each with the fog 0-5 scout walks from the capital leave (12-85% of the map explored, median
+  30%). It makes about 500 maps a second on 2 threads; `--maps N` trains the fog output on N batches of them before
+  the games. In a short test, 150 batches brought the fog output's loss on real games from 0.44 to 0.20.
+
+**Not yet:** the fading score reward (the rest of item 4).
 
 **Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
 units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer

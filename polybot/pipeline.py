@@ -10,7 +10,8 @@ Stages (each in its own folder under --out; arm C's recipe, the bake-off winner)
 3. ppo:    PPO from stage 2 (self-play plus a pool of frozen opponents, KL anchor to the clone);
 4. arena:  the clones and the PPO networks against Crazy, and the PPO networks against each other.
 With --step1, both imitation stages use the step-1 inputs and guessing outputs (polybot.extras), random board
-rotations, and train the value only at the first decision of each turn.
+rotations, and train the value only at the first decision of each turn; the AI stage starts with fog pretraining on
+freshly generated maps.
 Every evaluation of every stage includes a benchmark against the built-in Crazy AI. A stage with a DONE file is
 skipped; an unfinished one resumes from its last checkpoint, so after an interruption run the same command again.
 """
@@ -36,7 +37,7 @@ def stage_cmds(a) -> list[tuple[str, list[str]]]:
     return [
         ("ai", py + ["polybot.imitate", "--nets", a.nets, "--out", f"{o}/ai", "--ai-games", str(a.ai_games),
                      "--val-ai", str(a.val_ai), "--epochs", "1", "--patience", "0", "--eval-every",
-                     str(a.eval_every)] + common),
+                     str(a.eval_every)] + common + (["--maps", str(a.map_steps)] if a.step1 else [])),
         ("human", py + ["polybot.imitate", "--nets", a.nets, "--out", f"{o}/human", "--human", "es_train",
                         "--val", "es_val", "--init", f"{o}/ai", "--init-which", "last", "--epochs",
                         str(a.human_epochs), "--patience", "3", "--eval-every", str(a.eval_every),
@@ -129,6 +130,8 @@ def main(argv=None):
     ap.add_argument("--stages", default="ai,human,ppo,arena")
     ap.add_argument("--step1", action="store_true",
                     help="step 1 of the design doc: new inputs and guessing outputs, rotations, value at turn starts")
+    ap.add_argument("--map-steps", type=int, default=2000,
+                    help="with --step1: batches of fog pretraining on generated maps before the AI games")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--arena-only", action="store_true")
     a = ap.parse_args(argv)

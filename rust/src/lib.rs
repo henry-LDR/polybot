@@ -1,6 +1,7 @@
 //! `polybot_core`: polybot's game-side work in Rust. Python keeps only the networks and their training.
 
 pub mod extras;
+pub mod maps;
 pub mod pool;
 pub mod replay;
 pub mod stats;
@@ -12,6 +13,7 @@ use pyo3::prelude::*;
 fn polybot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pool::Pool>()?;
     m.add_class::<replay::Stream>()?;
+    m.add_class::<maps::Maps>()?;
     m.add("RULES", view::RULES)?;
     m.add("TILE_PLANES", view::TILE_PLANES)?;
     m.add("RESIGN", view::RESIGN)?;

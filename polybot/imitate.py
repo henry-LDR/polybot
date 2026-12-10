@@ -140,6 +140,21 @@ class Learner:
                 self.run[k] = self.run.get(k, 0.0) + x.detach().float()
         self.run["n"] += 1
 
+    def fog_step(self, mb: dict) -> dict:
+        """One step of fog pretraining on generated maps (item 9): only the fog output's losses."""
+        with torch.autocast(self.device.type, enabled=self.dtype is not None, dtype=self.dtype or torch.float32):
+            x, g = features(mb["tiles"], mb["scalars"], mb["players"], mb["tech"], None, mb["globals"], mb["planes"])
+            fog = self.model.fog(x, g)
+        ls = ex.fog_losses(fog, mb["label_planes"])
+        loss = sum(ls.values())
+        self.opt.zero_grad(set_to_none=True)
+        self.scaler.scale(loss).backward()
+        self.scaler.unscale_(self.opt)
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+        self.scaler.step(self.opt)
+        self.scaler.update()
+        return {k: v.detach().float() for k, v in ls.items()}
+
     def checkpoint(self, which: str):
         atomic_save({"model": self.model.state_dict(), "opt": self.opt.state_dict(), "scaler": self.scaler.state_dict(),
                      "state": self.state, "config": dataclasses.asdict(self.cfg),
@@ -202,9 +217,11 @@ def main(argv=None):
     ap.add_argument("--value-starts", action="store_true",
                     help="train the value only on each turn's first decision (needs --extras)")
     ap.add_argument("--rotate", action="store_true", help="turn each training batch by a random quarter turn")
+    ap.add_argument("--maps", type=int, default=0,
+                    help="steps of fog pretraining on freshly generated maps before the games (needs --extras)")
     args = ap.parse_args(argv)
-    if args.value_starts and not args.extras:
-        ap.error("--value-starts needs --extras")
+    if (args.value_starts or args.maps) and not args.extras:
+        ap.error("--value-starts and --maps need --extras")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cudnn.benchmark = True
@@ -287,6 +304,30 @@ def main(argv=None):
     t_start = time.time()
     rate_t, rate_n = time.time(), 0
     last_save = time.time()
+    if args.maps and stage.get("maps_done", 0) < args.maps:
+        stage.setdefault("maps_done", 0)
+        sums, n = {}, 0
+        t0 = time.time()
+        for mb in ex.map_batches(args.seed * 1000 + stage["maps_done"] // 1000, args.batch, args.workers):
+            mb = {k: v.to(device, non_blocking=True) for k, v in mb.items()}
+            for l in learners:
+                for k, v in l.fog_step(mb).items():
+                    sums[(l.name, k)] = sums.get((l.name, k), 0.0) + v
+            stage["maps_done"] += 1
+            n += 1
+            done = stage["maps_done"] >= args.maps
+            if stage["maps_done"] % args.eval_every == 0 or done or time.time() - last_save > 60 * args.save_every_min:
+                for l in learners:
+                    rec = {"maps_step": stage["maps_done"], "maps_per_sec": round(n * args.batch / (time.time() - t0), 1)}
+                    rec |= {f"maps_{k}": round(float(sums[(l.name, k)]) / n, 4)
+                            for k in ("fog_city", "fog_terrain", "fog_resource")}
+                    print(json.dumps(rec), file=l.log, flush=True)
+                    print(json.dumps({"net": l.name} | rec), flush=True)
+                    l.checkpoint("last")
+                save_progress()
+                sums, n, t0, last_save = {}, 0, time.time(), time.time()
+            if done:
+                break
     while stage["epoch"] < args.epochs and any(not l.state["stopped"] for l in learners):
         seed = args.seed * 1_000_000 + stage["epoch"] * 1000 + stage["restarts"]
         ai = data.ai_games(args.ai_games, seed=args.seed * 100 + stage["epoch"] * 10 + stage["restarts"] % 10) \

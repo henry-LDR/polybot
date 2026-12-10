@@ -83,3 +83,17 @@ def test_old_checkpoint_loads_into_the_bigger_network():
         l1, v1, aux = new(x1, g1, b.moves, b.move_pos, aux=True)
     assert torch.allclose(l0, l1, atol=1e-5) and torch.allclose(v0, v1, atol=1e-5)  # new inputs start switched off
     assert aux["fog"].shape[-1] == b.tiles.shape[-1]
+
+
+def test_generated_maps():
+    gen = core.Maps(seed=2, workers=2)
+    tiles, scalars, players, tech, xg, xp, lp = gen.batch(64)
+    assert len(tiles) >= 60
+    assert set(np.unique(xg[:, 0])) <= set(range(1, 7))
+    explored = tiles[:, 0].mean(1)
+    assert explored.min() > 0.05 and explored.max() < 1.0
+    fog = lp[:, 0]
+    assert ((fog >= 0) == (tiles[:, 0] == 0)).all()  # labels exactly on the unexplored tiles
+    assert (xp[:, 1][fog == 3] > 0).all()
+    again = core.Maps(seed=2, workers=4).batch(64)
+    assert np.array_equal(again[0], tiles)  # the same seed gives the same maps, whatever the thread count

@@ -149,6 +149,10 @@ class PolicyValueNet(nn.Module):
                 x = self.attn[layer[i]](x)
         return F.relu(self.trunk_norm(x))
 
+    def fog(self, tiles, globals_):
+        """The fog output alone: [B, AUX_FOG, S*S]."""
+        return self.aux_fog(self.trunk(tiles, globals_)).flatten(2)
+
     def forward(self, tiles, globals_, moves, move_pos, aux: bool = False):
         """Returns (move_logits [M], value_logit [B]), and with `aux` also the guessing outputs as a dict."""
         x = self.trunk(tiles, globals_)
