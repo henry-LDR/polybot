@@ -874,7 +874,10 @@ All three get the same new inputs and outputs (step 1), the same data, the same 
   30%). It makes about 500 maps a second on 2 threads; `--maps N` trains the fog output on N batches of them before
   the games. In a short test, 150 batches brought the fog output's loss on real games from 0.44 to 0.20.
 
-**Not yet:** the fading score reward (the rest of item 4).
+- The score reward (the rest of item 4): in PPO, each step's advantage gets 0.1 x the change in the mover's score
+  lead (in thousands of points), with the lead counted as 0 once the game ends. That is potential-based shaping, so
+  over a game the bonuses add up to a constant and cannot change which strategy is best; the value's targets stay
+  the plain result. The weight fades to 0 over the first 20 updates (`--score-coef`, `--score-fade`).
 
 **Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
 units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer

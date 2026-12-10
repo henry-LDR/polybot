@@ -97,3 +97,21 @@ def test_generated_maps():
     assert (xp[:, 1][fog == 3] > 0).all()
     again = core.Maps(seed=2, workers=4).batch(64)
     assert np.array_equal(again[0], tiles)  # the same seed gives the same maps, whatever the thread count
+
+
+def test_score_bonus_cannot_change_the_best_strategy():
+    from polybot.ppo_pool import gae
+
+    rng = np.random.default_rng(0)
+    n = 30
+    players = np.full((n, 4, 4), -1, np.int64)
+    players[:, 0, 0], players[:, 1, 0] = 1, 2
+    players[:, 0, 3] = rng.integers(0, 3000, n)
+    players[:, 1, 3] = rng.integers(0, 3000, n)
+    ro = {"pick": np.zeros(n, np.int64), "game": np.zeros(n, np.int64), "seat": np.ones(n, np.int64),
+          "order": np.arange(n), "value": rng.random(n).astype(np.float32), "players": players}
+    plain_adv, plain_ret = gae(ro, {(0, 1): 1.0}, lam=1.0)
+    adv, ret = gae(ro, {(0, 1): 1.0}, lam=1.0, score_coef=0.1)
+    lead0 = (players[0, 0, 3] - players[0, 1, 3]) / 1000.0
+    assert np.isclose(adv[0] - plain_adv[0], -0.1 * lead0, atol=1e-5)  # the bonuses telescope
+    assert np.array_equal(ret, plain_ret)  # the value's targets are unchanged

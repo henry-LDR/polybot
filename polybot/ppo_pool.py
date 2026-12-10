@@ -194,11 +194,24 @@ def play_round(learners, args, device, rng: random.Random, seed_base: int):
     return out
 
 
-def gae(ro: dict, result: dict, lam: float):
-    """Advantages and lambda-returns per position along each (game, seat) trajectory; gamma 1, reward at the end."""
+def score_potential(players: np.ndarray) -> np.ndarray:
+    """The mover's score lead as it sees it, in thousands of points (its own score while the opponent is unmet)."""
+    p = players.astype(np.float32)
+    met = players[:, 1, 0] > 0
+    return (p[:, 0, 3].clip(min=0) - np.where(met, p[:, 1, 3].clip(min=0), 0.0)) / 1000.0
+
+
+def gae(ro: dict, result: dict, lam: float, score_coef: float = 0.0):
+    """Advantages and lambda-returns per position along each (game, seat) trajectory; gamma 1, reward at the end.
+
+    With `score_coef`, the advantages also get a potential-based bonus for widening the score lead (item 4):
+    score_coef x (lead after - lead before) per step, with the lead counted as 0 once the game is over. Over a whole
+    game the bonuses add up to -score_coef x the lead at its start, so they cannot change which strategy is best, only
+    how soon a good move is credited. The value's targets (the returns) stay the plain game result."""
     n = len(ro["pick"])
     adv = np.zeros(n, np.float32)
     ret = np.zeros(n, np.float32)
+    phi = score_potential(ro["players"]) if score_coef else np.zeros(n, np.float32)
     key = ro["game"] * 4 + ro["seat"]
     order = np.lexsort((ro["order"], key))
     value = ro["value"]
@@ -209,11 +222,15 @@ def gae(ro: dict, result: dict, lam: float):
             j += 1
         idx = order[i:j]
         z = result[(int(ro["game"][idx[0]]), int(ro["seat"][idx[0]]))]
-        last = 0.0
+        last, shaped = 0.0, 0.0
         for t in range(len(idx) - 1, -1, -1):
-            v_next = z if t == len(idx) - 1 else value[idx[t + 1]]
-            last = (v_next - value[idx[t]]) + lam * last
-            adv[idx[t]] = last
+            end = t == len(idx) - 1
+            v_next = z if end else value[idx[t + 1]]
+            delta = v_next - value[idx[t]]
+            last = delta + lam * last
+            bonus = score_coef * ((0.0 if end else phi[idx[t + 1]]) - phi[idx[t]])
+            shaped = delta + bonus + lam * shaped
+            adv[idx[t]] = shaped
             ret[idx[t]] = last + value[idx[t]]
         i = j
     return adv, np.clip(ret, 0.0, 1.0)
@@ -296,6 +313,9 @@ def main(argv=None):
     ap.add_argument("--final-bench-seeds", type=int, default=100)
     ap.add_argument("--workers", type=int, default=0, help="Rust threads (0: every core)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--score-coef", type=float, default=0.0,
+                    help="weight of the score-lead bonus in the advantages (item 4), fading to 0 over --score-fade")
+    ap.add_argument("--score-fade", type=int, default=20, help="updates over which the score bonus fades out")
     args = ap.parse_args(argv)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -331,7 +351,8 @@ def main(argv=None):
         t3 = time.time()
         for l, (ro, result, summary) in zip(learners, rounds):
             t_u = time.time()
-            adv, ret = gae(ro, result, args.lam)
+            coef = args.score_coef * max(0.0, 1.0 - l.state["update"] / max(args.score_fade, 1))
+            adv, ret = gae(ro, result, args.lam, coef)
             st = update(l, ro, adv, ret, args)
             vs = [g for g in summary if g["tag"][0] == "pool"]
             won = sum(1 for g in vs if g["winner"] == g["tag"][1])
@@ -343,6 +364,8 @@ def main(argv=None):
                    "vs_pool_games": len(vs), "turn_limit": sum(g["how"] == "turn limit" for g in summary),
                    "mean_turns": round(float(np.mean([g["turns"] for g in summary])), 1),
                    "mean_return": round(float(np.mean(ret)), 3)} | st
+            if args.score_coef:
+                rec["score_coef"] = round(coef, 4)
             if l.name in bm:
                 rec["vs_crazy"] = bm[l.name]
                 rec["bench_secs"] = round(t3 - t2, 1)

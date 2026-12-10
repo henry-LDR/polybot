@@ -45,7 +45,8 @@ def stage_cmds(a) -> list[tuple[str, list[str]]]:
         ("ppo", py + ["polybot.ppo_pool", "--nets", ",".join(n.split(":")[0] for n in a.nets.split(",")),
                       "--init", f"{o}/human", "--out", f"{o}/ppo", "--updates", str(a.ppo_updates),
                       "--games", str(a.ppo_games), "--workers", str(a.workers), "--bench-seeds", str(a.bench_seeds),
-                      "--final-bench-seeds", str(a.final_bench_seeds)]),
+                      "--final-bench-seeds", str(a.final_bench_seeds)]
+                + (["--score-coef", "0.1"] if a.step1 else [])),
         ("arena", py + ["polybot.pipeline", "--arena-only", "--nets", a.nets, "--out", o, "--workers",
                         str(a.workers), "--arena-seeds", str(a.arena_seeds)]),
     ]
