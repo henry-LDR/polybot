@@ -43,7 +43,8 @@ struct Pos {
 /// What to collect besides the view: the extra inputs and labels, and the move effects (which need the extras).
 #[derive(Clone, Copy, Default)]
 struct Want {
-    extra: bool,
+    /// Steps of extra inputs (0 for none; see `extras::steps_of`).
+    extra: u8,
     effects: bool,
 }
 
@@ -65,7 +66,7 @@ struct Extra {
     start: bool,
 }
 
-fn extra_of(e: &Engine, h: &History, start: bool) -> Box<Extra> {
+fn extra_of(e: &Engine, h: &History, steps: u8, start: bool) -> Box<Extra> {
     let cells = e.s.map.tiles.len();
     let mut x = Extra {
         globals: [-1; EXTRA_GLOBALS],
@@ -75,8 +76,8 @@ fn extra_of(e: &Engine, h: &History, start: bool) -> Box<Extra> {
         future: [-1; FUTURE],
         start,
     };
-    h.globals(e, &mut x.globals);
-    extras::planes(e, h, &mut x.planes);
+    h.globals(e, steps, &mut x.globals);
+    extras::planes(e, h, steps, &mut x.planes);
     extras::labels(e, &mut x.label_globals, &mut x.label_planes);
     Box::new(x)
 }
@@ -190,7 +191,7 @@ fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32, 
         if e.current_player() != c.player {
             return Err(format!("a record by player {} with player {} to move", c.player, e.current_player()));
         }
-        if want.extra && !e.is_over() {
+        if want.extra > 0 && !e.is_over() {
             started |= hist.update(&e);
         }
         let human = e.player(c.player).is_some_and(|p| !p.auto_play);
@@ -206,8 +207,8 @@ fn human_game(path: &str, ratings: [f32; 2], side: usize, tw: usize, game: i32, 
                         2 => ratings[1],
                         _ => 1500.0,
                     };
-                    if want.extra {
-                        let x = extra_of(&e, &hist, std::mem::take(&mut started));
+                    if want.extra > 0 {
+                        let x = extra_of(&e, &hist, want.extra, std::mem::take(&mut started));
                         if want.effects {
                             p.effects = Some(effects_of(&e, &offer, &x));
                         }
@@ -248,7 +249,7 @@ fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u
             n.truncated += 1;
             break;
         }
-        if want.extra {
+        if want.extra > 0 {
             started |= hist.update(&e);
         }
         let me = e.current_player();
@@ -264,8 +265,8 @@ fn ai_game(src: (i32, &[i32], i32, i32), side: usize, tw: usize, action_limit: u
         let key = view::sort_key(&view::row(&e, me, &cmd));
         if let Some(pick) = offer.iter().position(|(r, _)| view::sort_key(r) == key) {
             let mut p = snapshot(&e, side, tw, &offer, pick, game);
-            if want.extra {
-                let x = extra_of(&e, &hist, std::mem::take(&mut started));
+            if want.extra > 0 {
+                let x = extra_of(&e, &hist, want.extra, std::mem::take(&mut started));
                 if want.effects {
                     p.effects = Some(effects_of(&e, &offer, &x));
                 }
@@ -405,7 +406,7 @@ impl Stream {
     /// difficulty, game number)`. One pass over all of them, in a shuffled order when `shuffle`; positions are drawn
     /// at random from a buffer of `buffer` positions (in order when not shuffled).
     #[new]
-    #[pyo3(signature = (human=Vec::new(), ai=Vec::new(), side=14, buffer=32768, shuffle=true, seed=0, workers=0, chunk=0, action_limit=3000, extras=false, effects=false))]
+    #[pyo3(signature = (human=Vec::new(), ai=Vec::new(), side=14, buffer=32768, shuffle=true, seed=0, workers=0, chunk=0, action_limit=3000, extras=None, effects=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         human: Vec<(String, f32, f32, i32)>,
@@ -417,11 +418,12 @@ impl Stream {
         workers: usize,
         chunk: usize,
         action_limit: u32,
-        extras: bool,
+        extras: Option<&Bound<'_, PyAny>>,
         effects: bool,
     ) -> PyResult<Self> {
-        if effects && !extras {
-            return Err(PyValueError::new_err("effects=True needs extras=True"));
+        let steps = extras::steps_of(extras)?;
+        if effects && steps < extras::ALL_STEPS {
+            return Err(PyValueError::new_err("effects=True needs extras=True (or 3)"));
         }
         let mut sources = Vec::with_capacity(human.len() + ai.len());
         let mut game_nos = Vec::with_capacity(sources.capacity());
@@ -461,7 +463,7 @@ impl Stream {
                 side,
                 tech_width: view::tech_width(),
                 action_limit,
-                want: Want { extra: extras, effects },
+                want: Want { extra: steps, effects },
                 counts: Counts::default(),
             }),
         })
@@ -520,7 +522,7 @@ impl Stream {
             PyArray1::from_vec(py, outcome).into_any(),
             PyArray1::from_vec(py, game).into_any(),
         ];
-        if inner.want.extra {
+        if inner.want.extra > 0 {
             let (mut xg, mut xp, mut lg, mut lp, mut fu) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let mut st: Vec<bool> = Vec::with_capacity(picked.len());
             for p in &picked {

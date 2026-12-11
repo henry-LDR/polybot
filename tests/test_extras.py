@@ -70,6 +70,32 @@ def test_a_turn_per_position_equals_turning_each_alone():
         assert torch.equal(mixed.moves[rows], whole.moves[rows])
 
 
+def test_fewer_steps_give_the_same_first_steps():
+    games = data.ai_games(2, seed=6)
+    full = data.positions(ai=games, extras=True)
+    cells = full["tiles"].shape[-1]
+    g1 = ex.STEP1_GLOBALS
+    p1, p2 = ex.STEP1_PLANES * cells, (ex.STEP1_PLANES + ex.STEP2_PLANES) * cells
+    for steps in (1, 2):
+        part = data.positions(ai=games, extras=steps)
+        xg = part["extra_globals"]
+        xp = part["extra_planes"].reshape(len(xg), -1)
+        fg = full["extra_globals"]
+        fp = full["extra_planes"].reshape(len(fg), -1)
+        upto_g, upto_p = (g1, p1) if steps == 1 else (fg.shape[1], p2)
+        assert np.array_equal(xg[:, :upto_g], fg[:, :upto_g]) and (xg[:, upto_g:] == 0).all()
+        assert np.array_equal(xp[:, :upto_p], fp[:, :upto_p]) and (xp[:, upto_p:] == 0).all()
+        assert np.array_equal(part["extra_label_planes"], full["extra_label_planes"])
+    assert np.array_equal(data.positions(ai=games, extras=3)["extra_planes"], full["extra_planes"])
+    with pytest.raises(ValueError):
+        core.Stream(ai=games, extras=1, effects=True)
+    with pytest.raises(ValueError):
+        core.Stream(ai=games, extras=4)
+    pool = core.Pool([(77, [2, 3], 1, ["net:0", "ai:hard"])], slots=1, extras=1)
+    xg, xp = pool.extras(0)
+    assert (xg[:, g1:] == 0).all() and (xp.reshape(len(xg), -1)[:, p1:] == 0).all()
+
+
 def test_pool_gives_the_same_inputs_shape():
     games = [(77, [2, 3], m, ["net:0", "ai:hard"]) for m in (1, 3)]
     pool = core.Pool(games, slots=2, extras=True)

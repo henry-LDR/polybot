@@ -58,7 +58,8 @@ struct Cfg {
     max_turns: u32,
     action_limit: u32,
     record: bool,
-    extras: bool,
+    /// Steps of extra inputs (0 for none; see `extras::steps_of`).
+    extras: u8,
 }
 
 /// One decision a network made, kept when the pool records.
@@ -186,7 +187,7 @@ impl Slot {
             if (turn, mover) != self.seen {
                 self.seen = (turn, mover);
                 self.stats.turn_start(e, mover, turn);
-                if cfg.extras {
+                if cfg.extras > 0 {
                     self.hist.update(e);
                 }
             }
@@ -377,6 +378,7 @@ impl Inner {
     /// The step-1 inputs of the positions `waiting(net)` returns, in the same order.
     fn extras(&mut self, net: u16) -> (Vec<i32>, Vec<i16>) {
         let cells = usize::from(self.cfg.side) * usize::from(self.cfg.side);
+        let steps = self.cfg.extras;
         let mut targets: Vec<&mut Slot> = self.slots.iter_mut().filter(|s| s.waiting_on() == Some(net)).collect();
         let k = targets.len();
         let (mut g, mut p) = (vec![-1i32; k * EXTRA_GLOBALS], vec![0i16; k * EXTRA_PLANES * cells]);
@@ -386,8 +388,8 @@ impl Inner {
                 .zip(targets.par_iter_mut())
                 .for_each(|((g, p), slot)| {
                     let e = slot.game.as_ref().expect("a waiting slot has a game");
-                    slot.hist.globals(e, g);
-                    extras::planes(e, &slot.hist, p);
+                    slot.hist.globals(e, steps, g);
+                    extras::planes(e, &slot.hist, steps, p);
                 })
         });
         (g, p)
@@ -456,7 +458,7 @@ impl Pool {
     /// `slots` games run at once. A game still going at the start of turn `max_turns`, or after `action_limit`
     /// commands, is stopped without a winner. With `record`, the networks' decisions (pick, log-prob, value) are kept.
     #[new]
-    #[pyo3(signature = (games, slots=256, side=14, mode=4, max_turns=60, action_limit=3000, workers=0, record=false, extras=false))]
+    #[pyo3(signature = (games, slots=256, side=14, mode=4, max_turns=60, action_limit=3000, workers=0, record=false, extras=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -468,8 +470,9 @@ impl Pool {
         action_limit: u32,
         workers: usize,
         record: bool,
-        extras: bool,
+        extras: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let extras = extras::steps_of(extras)?;
         let mut specs = Vec::with_capacity(games.len());
         for (seed, tribes, map, seats) in games {
             if seats.len() != tribes.len() {
@@ -559,7 +562,7 @@ impl Pool {
         net: u16,
     ) -> PyResult<(Bound<'py, numpy::PyArray2<i32>>, Bound<'py, numpy::PyArray3<i16>>)> {
         let mut g = locked(self)?;
-        if !g.cfg.extras {
+        if g.cfg.extras == 0 {
             return Err(PyValueError::new_err("the pool was made without extras=True"));
         }
         let inner = &mut *g;

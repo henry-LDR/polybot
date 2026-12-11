@@ -31,6 +31,9 @@ use polytopia_sim as engine;
 use engine::rules::economy;
 use engine::engine::tables::terrain;
 use engine::{Engine, NATURE};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBool;
 
 const RUIN: i32 = 2;
 pub const HISTORY: usize = 5;
@@ -42,6 +45,25 @@ pub const STEP2_PLANES: usize = 13;
 pub const STEP3_PLANES: usize = crate::effects::THREAT_PLANES;
 pub const EXTRA_GLOBALS: usize = STEP1_GLOBALS + STEP2_GLOBALS;
 pub const EXTRA_PLANES: usize = STEP1_PLANES + STEP2_PLANES + STEP3_PLANES;
+/// Every step's inputs: what `extras=True` asks for.
+pub const ALL_STEPS: u8 = 3;
+
+/// The steps of extra inputs a Python `extras` argument asks for: `True` every step, `False` or `None` none, or a
+/// number of steps (1 to 3). Steps not asked for stay 0, so the arrays keep their shapes (a network reads only its
+/// own steps anyway), and fewer steps are faster: on Colab's 2 cores the stream made about a third fewer step-1
+/// positions a second when it also computed steps 2 and 3, whose threat maps cost the most.
+pub fn steps_of(obj: Option<&Bound<'_, PyAny>>) -> PyResult<u8> {
+    let Some(o) = obj.filter(|o| !o.is_none()) else { return Ok(0) };
+    if let Ok(b) = o.downcast::<PyBool>() {
+        return Ok(if b.is_true() { ALL_STEPS } else { 0 });
+    }
+    let bad = || PyValueError::new_err("extras must be True, False or a number of steps (1 to 3)");
+    let n: u8 = o.extract().map_err(|_| bad())?;
+    if n > ALL_STEPS {
+        return Err(bad());
+    }
+    Ok(n)
+}
 /// The opponent's techs, cities, city levels, units, army value (unit costs), stars and score.
 pub const LABEL_GLOBALS: usize = 7;
 /// Under the fog (-1 on explored tiles): city kind (0 none, 1 village, 2 enemy city, 3 enemy capital, 4 other),
@@ -133,11 +155,15 @@ impl History {
         m.iter().find(|(t, _)| *t >= turn + AHEAD).or(m.last()).map_or([-1; FUTURE], |(_, v)| *v)
     }
 
-    /// The extra globals of the player to move (`EXTRA_GLOBALS` values).
-    pub fn globals(&self, e: &Engine, out: &mut [i32]) {
+    /// The extra globals of the player to move (`EXTRA_GLOBALS` values), for `steps` steps (see `steps_of`).
+    pub fn globals(&self, e: &Engine, steps: u8, out: &mut [i32]) {
         out.fill(-1);
         out[1 + 2 * HISTORY..STEP1_GLOBALS].fill(0);
-        step2_globals(e, &mut out[STEP1_GLOBALS..]);
+        if steps >= 2 {
+            step2_globals(e, &mut out[STEP1_GLOBALS..]);
+        } else {
+            out[STEP1_GLOBALS..].fill(0);
+        }
         out[0] = e.s.settings.map_preset;
         let me = usize::from(e.current_player());
         if let Some(s) = self.seen.get(me) {
@@ -340,8 +366,9 @@ pub(crate) fn chebyshev_near(side: i32, i: usize, r: i32) -> impl Iterator<Item 
     })
 }
 
-/// The extra tile planes of the player to move (`EXTRA_PLANES` x cells, row-major by plane).
-pub fn planes(e: &Engine, hist: &History, out: &mut [i16]) {
+/// The extra tile planes of the player to move (`EXTRA_PLANES` x cells, row-major by plane), for `steps` steps (see
+/// `steps_of`; the rest stay 0).
+pub fn planes(e: &Engine, hist: &History, steps: u8, out: &mut [i16]) {
     let me = e.current_player();
     let tiles = &e.s.map.tiles;
     let cells = tiles.len();
@@ -376,8 +403,12 @@ pub fn planes(e: &Engine, hist: &History, out: &mut [i16]) {
         }
         out[2 * cells + i] = chebyshev_near(side, i, 2).filter(|&j| orphan[j]).count() as i16;
     }
-    step2_planes(e, hist, &mut out[STEP1_PLANES * cells..(STEP1_PLANES + STEP2_PLANES) * cells]);
-    crate::effects::threat(e, &mut out[(STEP1_PLANES + STEP2_PLANES) * cells..]);
+    if steps >= 2 {
+        step2_planes(e, hist, &mut out[STEP1_PLANES * cells..(STEP1_PLANES + STEP2_PLANES) * cells]);
+    }
+    if steps >= 3 {
+        crate::effects::threat(e, &mut out[(STEP1_PLANES + STEP2_PLANES) * cells..]);
+    }
 }
 
 /// The labels of the player to move: the opponent's hidden numbers (`LABEL_GLOBALS`) and what is under the fog

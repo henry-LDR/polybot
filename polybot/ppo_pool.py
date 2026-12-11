@@ -147,9 +147,9 @@ def play_round(learners, args, device, rng: random.Random, seed_base: int):
             owner.append((k, tag))
     import polybot_core as core
 
-    extras = any(l.model.cfg.extras for l in learners)
-    effects = any(l.model.cfg.extras >= 3 for l in learners)
-    kw = {"extras": True} if extras else {}
+    steps = max(int(l.model.cfg.extras) for l in learners)  # extra inputs' steps (0 for none); opponents are snapshots
+    extras, effects = steps > 0, steps >= 3
+    kw = {"extras": steps} if steps else {}
     pool = core.Pool(games, slots=len(games), max_turns=args.max_turns, action_limit=args.action_limit,
                      workers=args.workers, **kw)
     chunks = [Chunks() for _ in learners]

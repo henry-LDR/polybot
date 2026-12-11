@@ -79,8 +79,8 @@ fn one_map(seed: i64, side: u16, tw: usize) -> Option<Map> {
     view::write_view(&e, &mut m.tiles, &mut m.scalars, &mut m.players, &mut m.tech[..tw]);
     let mut hist = History::default();
     hist.update(&e);
-    hist.globals(&e, &mut m.globals);
-    extras::planes(&e, &hist, &mut m.planes);
+    hist.globals(&e, extras::ALL_STEPS, &mut m.globals);
+    extras::planes(&e, &hist, extras::ALL_STEPS, &mut m.planes);
     let mut unused = [0; LABEL_GLOBALS];
     extras::labels(&e, &mut unused, &mut m.labels);
     Some(m)

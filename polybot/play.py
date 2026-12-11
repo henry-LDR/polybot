@@ -16,8 +16,8 @@ def play(games, agents, slots: int = 512, max_turns: int = 60, action_limit: int
     """Play `games` to the end with `agents[k]` as "net:k"; returns one dict per game, in the order of `games`."""
     import polybot_core as core
 
-    extras = any(getattr(a, "extras", False) for a in agents)
-    kw = {"extras": True} if extras else {}
+    steps = max((int(getattr(a, "extras", 0) or 0) for a in agents), default=0)  # extra inputs' steps (0 for none)
+    kw = {"extras": steps} if steps else {}
     pool = core.Pool(games, slots=slots, side=side, mode=mode, max_turns=max_turns, action_limit=action_limit,
                      workers=workers, record=record, **kw)
     out: list[dict] = list(pool.finished())

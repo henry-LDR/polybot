@@ -165,7 +165,8 @@ pub struct LinesInner {
     pub threads: Arc<rayon::ThreadPool>,
     pub side: usize,
     pub tech_width: usize,
-    pub extras: bool,
+    /// Steps of extra inputs (0 for none; see `extras::steps_of`).
+    pub extras: u8,
 }
 
 /// The lines of one search; see the module documentation.
@@ -219,6 +220,7 @@ impl LinesInner {
 
     fn extras(&mut self, live_only: bool) -> (Vec<i32>, Vec<i16>) {
         let cells = self.side * self.side;
+        let steps = self.extras;
         let mut targets: Vec<&mut Line> = self
             .lines
             .iter_mut()
@@ -234,8 +236,8 @@ impl LinesInner {
                 .zip(p.par_chunks_mut((EXTRA_PLANES * cells).max(1)))
                 .zip(targets.par_iter_mut())
                 .for_each(|((g, p), l)| {
-                    l.hist.globals(&l.game, g);
-                    extras::planes(&l.game, &l.hist, p);
+                    l.hist.globals(&l.game, steps, g);
+                    extras::planes(&l.game, &l.hist, steps, p);
                 })
         });
         (g, p)
@@ -422,7 +424,7 @@ type FinalViews<'py> = (
 impl Lines {
     fn extras_of<'py>(&self, py: Python<'py>, live_only: bool) -> PyResult<Extras<'py>> {
         let mut g = locked(self)?;
-        if !g.extras {
+        if g.extras == 0 {
             return Err(PyValueError::new_err(
                 "the pool was made without extras=True",
             ));

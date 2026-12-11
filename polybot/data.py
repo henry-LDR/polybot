@@ -96,7 +96,7 @@ def iterate(human=(), ai=(), batch_size: int = 256, shuffle: bool = True, seed: 
     needs `extras`), each move also carries its effects as extra columns."""
     import polybot_core as core
 
-    kw = {"extras": True} if extras else {}
+    kw = {"extras": extras} if extras else {}  # True: every step's inputs; a number: that many steps (faster)
     if effects:
         kw["effects"] = True
     stream = core.Stream(human=list(human), ai=list(ai), side=side, buffer=buffer, shuffle=shuffle, seed=seed,
@@ -139,7 +139,7 @@ def positions(human=(), ai=(), side: int = 14, workers: int = 0, extras: bool = 
     """Every position of the given games, in order, as numpy arrays (for tests and small evaluations)."""
     import polybot_core as core
 
-    kw = {"extras": True} if extras else {}
+    kw = {"extras": extras} if extras else {}
     if effects:
         kw["effects"] = True
     s = core.Stream(human=list(human), ai=list(ai), side=side, buffer=1 << 30, shuffle=False, workers=workers, **kw)
