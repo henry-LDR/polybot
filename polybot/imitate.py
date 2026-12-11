@@ -217,7 +217,7 @@ def main(argv=None):
     ap.add_argument("--aux-coef", type=float, default=0.1, help="weight of each guessing output's loss")
     ap.add_argument("--value-starts", action="store_true",
                     help="train the value only on each turn's first decision (needs --extras)")
-    ap.add_argument("--rotate", action="store_true", help="turn each training batch by a random quarter turn")
+    ap.add_argument("--rotate", action="store_true", help="turn each training position by a random quarter turn")
     ap.add_argument("--maps", type=int, default=0,
                     help="steps of fog pretraining on freshly generated maps before the games (needs --extras)")
     args = ap.parse_args(argv)
@@ -340,7 +340,7 @@ def main(argv=None):
                               effects=args.extras >= 3):
             b = b.to(device)
             if args.rotate:
-                b = ex.rotate(b, int(torch.randint(4, (1,), generator=rot)))
+                b = ex.rotate(b, torch.randint(4, (b.tiles.shape[0],), generator=rot))  # a turn per position
             active = [l for l in learners if not l.state["stopped"]]
             if not active:
                 break

@@ -150,29 +150,37 @@ def rotation_map(side: int, k: int, device) -> torch.Tensor:
 TILE_INDEX_PLANES = (8, 22)  # ruling_city and unit_home hold tile indices
 
 
-def rotate(b, k: int):
-    """The batch `b` (a shards.Batch on any device) with the board turned by k quarter turns."""
-    if k % 4 == 0:
-        return b
+def rotate(b, k):
+    """The batch `b` (a shards.Batch on any device) with the board turned by `k` quarter turns: one int for the whole
+    batch, or one per position (a tensor [B]). Train with one per position: a batch turned as a whole has statistics
+    that depend on the turn, so batch norm's running statistics, which playing uses, fit none of the four turns (the
+    first step-1 run played far worse than it trained because of this)."""
     import dataclasses
 
     n, planes, cells = b.tiles.shape
+    dev = b.tiles.device
+    ks = (k.to(dev).long() if torch.is_tensor(k) else torch.full((n,), int(k), device=dev, dtype=torch.long)) % 4
+    if not bool((ks != 0).any()):
+        return b
     side = int(round(cells ** 0.5))
-    inv = rotation_map(side, k, b.tiles.device)
+    inv = torch.stack([rotation_map(side, j, dev) for j in range(4)])  # [turn, old tile] -> new tile
+    grid = torch.arange(cells, device=dev).view(side, side)
+    src = torch.stack([torch.rot90(grid, j, dims=(0, 1)).flatten() for j in range(4)])[ks]  # [B, new tile] -> old
 
-    def turn(x):  # [B, P, S*S]
-        return torch.rot90(x.view(x.shape[0], x.shape[1], side, side), k, dims=(2, 3)).reshape(x.shape)
+    def turn(x):  # [B, P, S*S], each position by its own turn (as torch.rot90 on [.., y, x])
+        return torch.gather(x, 2, src[:, None, :].expand(-1, x.shape[1], -1))
 
-    tiles = turn(b.tiles).clone()
+    tiles = turn(b.tiles)
     for p in TILE_INDEX_PLANES:
         v = tiles[:, p].long()
         ok = (v >= 0) & (v < cells)
-        tiles[:, p] = torch.where(ok, inv[v.clamp(0, cells - 1)], v).to(tiles.dtype)
+        tiles[:, p] = torch.where(ok, inv[ks[:, None].expand_as(v), v.clamp(0, cells - 1)], v).to(tiles.dtype)
     moves = b.moves.clone()
+    km = ks[b.move_pos.long()]
     for col in (1, 2):
         v = moves[:, col]
         ok = (v >= 0) & (v < cells)
-        moves[:, col] = torch.where(ok, inv[v.clamp(0, cells - 1)], v)
+        moves[:, col] = torch.where(ok, inv[km, v.clamp(0, cells - 1)], v)
     extra = None
     if b.extra is not None:
         extra = dict(b.extra)

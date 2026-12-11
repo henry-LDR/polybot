@@ -55,6 +55,21 @@ def test_rotations_keep_moves_on_their_tiles():
     assert torch.equal(r4.extra["label_planes"], b.extra["label_planes"])
 
 
+def test_a_turn_per_position_equals_turning_each_alone():
+    b = next(data.iterate(ai=data.ai_games(2, seed=5), batch_size=96, shuffle=False, extras=True))
+    ks = torch.randint(4, (b.tiles.shape[0],), generator=torch.Generator().manual_seed(1))
+    assert len(set(ks.tolist())) == 4
+    mixed = ex.rotate(b, ks)
+    for k in range(4):
+        whole = ex.rotate(b, k)
+        pos = (ks == k).nonzero().flatten()
+        assert torch.equal(mixed.tiles[pos], whole.tiles[pos])
+        for key in ("planes", "label_planes"):
+            assert torch.equal(mixed.extra[key][pos], whole.extra[key][pos])
+        rows = (ks[b.move_pos.long()] == k)
+        assert torch.equal(mixed.moves[rows], whole.moves[rows])
+
+
 def test_pool_gives_the_same_inputs_shape():
     games = [(77, [2, 3], m, ["net:0", "ai:hard"]) for m in (1, 3)]
     pool = core.Pool(games, slots=2, extras=True)
