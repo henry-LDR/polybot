@@ -821,6 +821,26 @@ This is how AlphaGo trained its value network: 30 million self-play games, one p
 
 All three get the same new inputs and outputs (step 1), the same data, the same number of training steps and the same seeds. Then they are compared on held-out move accuracy, held-out value loss and calibration, the opponent-guess and map-guess errors, and arena results: each against the built-in Crazy AI, and round-robin against each other. The deeper network on its own shows what depth buys; the attention network against it shows what attention adds.
 
+**First result (runs/cmp, finished 11 December):** this run used the old inputs, before step 1; the step-1 run
+repeats it with the new ones. Standard errors are about 0.03 for 200 games and 0.05 for 100.
+
+| | Original | Deeper | Attention |
+|---|---|---|---|
+| Held-out human moves predicted exactly | 42.9% | 43.0% | 43.5% |
+| Against Crazy after imitation (200 games) | 0.775 | 0.69 | 0.805 |
+| Against Crazy after PPO (200 games) | 0.805 | 0.80 | **0.84** |
+| Head-to-head after PPO (100 games each) | beat Deeper 0.58; lost to Attention 0.36 | lost to Attention 0.37 | |
+
+- Attention is ahead on every measure, and it wins both head-to-head matches by more than 2.5 standard errors.
+  Depth alone does not help: the deeper network is the weakest after imitation and loses to the original head to
+  head. So the gain comes from attention, which lets every tile take in the whole map.
+- All three beat the released C-ppo20, which scored 0.78 on 50 of the same games.
+- Imitating built-in-AI games alone gave 0.07 to 0.10 against Crazy; the human games are what made the networks
+  good (0.60 to 0.70 within 6,000 steps).
+- The value overfits: during human imitation its training loss fell to 0.05 while the held-out loss rose from
+  about 1.0 to 1.3 to 1.5, worse than always guessing 50% (0.69). It memorises which games were won. Step 1 trains
+  it on turn starts only; search inside the turn (below) waits on a better value.
+
 ### 7.5 Rust and compute
 
 **All game-side work moves to Rust** (crate `rust/`, Python module `polybot_core`). Python keeps the networks and their training, because the GPU does that arithmetic and Rust would not make it faster.
