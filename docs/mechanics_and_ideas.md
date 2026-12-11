@@ -846,6 +846,29 @@ repeats it with the new ones. Standard errors are about 0.03 for 200 games and 0
   about 1.0 to 1.3 to 1.5, worse than always guessing 50% (0.69). It memorises which games were won. Step 1 trains
   it on turn starts only; search inside the turn (below) waits on a better value.
 
+**Step-1 result (runs/step1, finished 11 December):** the same three networks, data and settings, plus everything in
+step 1: the new inputs and guessing outputs, map pretraining, rotations, the value trained on turn starts, and a
+fading score bonus in PPO. The comparison run's numbers are in brackets; standard errors as above.
+
+| | Original | Deeper | Attention |
+|---|---|---|---|
+| Held-out human moves predicted exactly | 44.1% (42.9%) | 44.2% (43.0%) | 44.8% (43.5%) |
+| Held-out value loss after imitation | 0.75 (1.32) | 0.63 (1.39) | 0.60 (1.52) |
+| Against Crazy after built-in-AI games only (100 games) | 0.135 (0.07) | 0.115 (0.10) | 0.15 (0.085) |
+| Against Crazy after imitation (200 games) | 0.735 (0.775) | 0.765 (0.69) | 0.82 (0.805) |
+| Against Crazy after PPO (200 games) | 0.855 (0.805) | 0.83 (0.80) | **0.885** (0.84) |
+| Head-to-head after PPO (100 games each) | beat Deeper 0.555; lost to Attention 0.42 | lost to Attention 0.35 | |
+
+- Step 1 made every network stronger after PPO, by 0.03 to 0.05 against Crazy. Played directly, step 1's attention
+  network beat the comparison run's attention network 0.605 (60 won, 39 lost, 1 drawn; 2.1 standard errors). It is
+  the strongest network so far.
+- The value gained the most: its held-out loss is about half the comparison run's. It still overfits (training loss
+  about 0.40), and the original network's 0.75 is still a little worse than always guessing 50%, so the value needs
+  more work before search inside the turn can rely on it.
+- After imitation alone the change is small and mixed (original 0.04 lower, deeper 0.075 higher); the gains show up
+  in PPO, which uses the value to judge which moves worked.
+- Attention again wins both of its head-to-head matches.
+
 ### 7.5 Rust and compute
 
 **All game-side work moves to Rust** (crate `rust/`, Python module `polybot_core`). Python keeps the networks and their training, because the GPU does that arithmetic and Rust would not make it faster.
