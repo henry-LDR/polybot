@@ -797,6 +797,11 @@ This is how AlphaGo trained its value network: 30 million self-play games, one p
 - One rule differs under a mirror: a pushed unit always tries the same side first, so a mirror can send it the other way when both sides are free.
 - **The test:** turn 1,000 positions 8 ways, and check that the legal moves match and that play continues identically. It decides whether mirrors are used.
 - Rotations help the policy. They don't fix the value's memorizing, since turned copies share one result.
+- **Turn each position on its own, never a whole batch** (fixed 11 December, 4e70fc5). The first step-1 run turned
+  whole batches, so each batch's statistics depended on its turn and batch norm's running statistics, which play
+  uses, fit none of them: at step 12000 the original network predicted 66% of held-out moves with each batch's own
+  statistics but 38% to 61% with the running ones, depending on the turn, and its benchmarks against Crazy were made
+  that way. The run was moved onto the fix at step 13,630, keeping its weights.
 
 **Not worth doing:** resampling or duplicating whole games. That adds weight, not information.
 
