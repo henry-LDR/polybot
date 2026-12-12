@@ -452,6 +452,19 @@ type Observation<'py> = (
     Bound<'py, numpy::PyArray2<i32>>,
 );
 
+fn parse_specs(games: Vec<(i64, Vec<i32>, i32, Vec<String>)>) -> PyResult<Vec<Spec>> {
+    let mut specs = Vec::with_capacity(games.len());
+    for (seed, tribes, map, seats) in games {
+        if seats.len() != tribes.len() {
+            return Err(PyValueError::new_err("one seat controller per tribe"));
+        }
+        let ctrl = seats.iter().map(|s| parse_ctrl(s)).collect::<PyResult<Vec<_>>>()?;
+        let seed = i32::try_from(seed).map_err(|_| PyValueError::new_err("seed out of range"))?;
+        specs.push(Spec { seed, tribes, map, ctrl, names: seats });
+    }
+    Ok(specs)
+}
+
 #[pymethods]
 impl Pool {
     /// `games`: one `(seed, tribes, map, seats)` per game, `seats` naming each seat's player ("net:0", "ai:crazy").
@@ -473,15 +486,7 @@ impl Pool {
         extras: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let extras = extras::steps_of(extras)?;
-        let mut specs = Vec::with_capacity(games.len());
-        for (seed, tribes, map, seats) in games {
-            if seats.len() != tribes.len() {
-                return Err(PyValueError::new_err("one seat controller per tribe"));
-            }
-            let ctrl = seats.iter().map(|s| parse_ctrl(s)).collect::<PyResult<Vec<_>>>()?;
-            let seed = i32::try_from(seed).map_err(|_| PyValueError::new_err("seed out of range"))?;
-            specs.push(Spec { seed, tribes, map, ctrl, names: seats });
-        }
+        let specs = parse_specs(games)?;
         let threads = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
@@ -498,6 +503,24 @@ impl Pool {
         };
         py.allow_threads(|| inner.refill());
         Ok(Pool { inner: Mutex::new(inner) })
+    }
+
+    /// Queue more games, `(seed, tribes, map, seats)` as for `Pool(...)`, after those already given: their indices
+    /// continue from there, and free slots start them at once. A pool kept topped up never runs down to its last few
+    /// long games.
+    fn add(&self, py: Python<'_>, games: Vec<(i64, Vec<i32>, i32, Vec<String>)>) -> PyResult<()> {
+        let specs = parse_specs(games)?;
+        let mut g = locked(self)?;
+        let inner = &mut *g;
+        inner.specs.extend(specs);
+        py.allow_threads(|| inner.refill());
+        Ok(())
+    }
+
+    /// Games given but not started yet.
+    fn queued(&self) -> PyResult<usize> {
+        let g = locked(self)?;
+        Ok(g.specs.len() - g.next)
     }
 
     /// The game (index into `games`) each of `slots` is playing.

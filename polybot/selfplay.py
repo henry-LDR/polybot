@@ -167,7 +167,7 @@ def main(argv=None):
     ap.add_argument("--pools", type=int, default=2,
                     help="batches of games played in turn, so the CPU steps one while the GPU works on another")
     ap.add_argument("--chunk", type=int, default=8,
-                    help="games set up at a time per batch, in units of its share of --concurrent")
+                    help="top-ups of a batch (each its share of --concurrent games) between changes of its opponent")
     ap.add_argument("--games-per-update", type=int, default=512)
     ap.add_argument("--overlap", type=int, default=1,
                     help="1: learn from each round between the play steps of the next (one machine only); 0: in turn")
@@ -347,33 +347,57 @@ def main(argv=None):
     per_pool = max(1, args.concurrent // args.pools)
 
     class Games:
-        """One of --pools batches of games, played in turn so that the CPU steps one while the GPU works on another:
-        the Rust pool, the global index of its first game, per game (learner seat or 0, opponent), the opponents, and
-        the batches still on the GPU (one per network)."""
+        """One of --pools batches of games, played in turn so that the CPU steps one while the GPU works on another.
+
+        It is kept topped up: whenever fewer than half its slots' worth of games are left to start, another slots'
+        worth is queued, so its slots never run down to the last long games of a fixed list (which played the
+        turn-limit games last and left the GPU half idle). Holds the Rust pool; per game in it, its global number, its
+        tag (learner seat or 0, opponent) and its opponent (-1 in self-play); the opponents (one at a time, changed
+        every --chunk top-ups and let go once their games are over), and the batches still on the GPU."""
 
         def __init__(self):
-            self.pending = []
-            self.renew()
+            self.pending, self.opps, self.tags, self.opp_of, self.left = [], [], [], [], []
+            self.gid = np.zeros(0, np.int64)
+            self.pool, self.added = None, 0
+            self.top_up()
 
-        def renew(self):
-            # one opponent per batch, drawn from the pool, so that its positions come in large batches too
-            pick = random.Random(f"selfplay-opp-{args.seed}-{args.machine}-{st['games_started']}")
-            self.opps = [pick.choice(opponents())] if args.pool_frac > 0 else []
-            self.base, games, self.tags = st["games_started"], [], []
-            for i in range(args.chunk * per_pool):
-                r = random.Random(f"selfplay-{args.seed}-{args.machine}-{self.base + i}")
+        def top_up(self):
+            if args.pool_frac > 0 and self.added % args.chunk == 0:  # a new opponent, drawn from the pool
+                pick = random.Random(f"selfplay-opp-{args.seed}-{args.machine}-{st['games_started']}")
+                self.opps.append(pick.choice(opponents()))
+                self.left.append(0)
+            j = len(self.opps) - 1
+            base, games = st["games_started"], []
+            for i in range(per_pool):
+                r = random.Random(f"selfplay-{args.seed}-{args.machine}-{base + i}")
                 tribes, mp = r.sample(TRIBES, 2), r.choice(MAPS)
                 if self.opps and r.random() < args.pool_frac:
-                    j, me = r.randrange(len(self.opps)), r.choice((1, 2))
+                    me = r.choice((1, 2))
                     seats = ["net:0", f"net:{j + 1}"] if me == 1 else [f"net:{j + 1}", "net:0"]
                     self.tags.append((me, self.opps[j].name))
+                    self.opp_of.append(j)
+                    self.left[j] += 1
                 else:
                     seats = ["net:0", "net:0"]
                     self.tags.append((0, "self"))
-                games.append((args.seed_base + 100_000_000 * args.machine + self.base + i, tribes, mp, seats))
-            st["games_started"] = self.base + len(games)
-            self.pool = core.Pool(games, slots=per_pool, max_turns=args.max_turns, action_limit=args.action_limit,
-                                  workers=args.workers, **kw)
+                    self.opp_of.append(-1)
+                games.append((args.seed_base + 100_000_000 * args.machine + base + i, tribes, mp, seats))
+            st["games_started"] = base + len(games)
+            self.gid = np.concatenate([self.gid, base + np.arange(len(games), dtype=np.int64)])
+            self.added += 1
+            if self.pool is None:
+                self.pool = core.Pool(games, slots=per_pool, max_turns=args.max_turns,
+                                      action_limit=args.action_limit, workers=args.workers, **kw)
+            else:
+                self.pool.add(games)
+
+        def ended(self, k: int):
+            """Game `k` of the pool is over: let its opponent go once none of its games are left."""
+            j = self.opp_of[k]
+            if j >= 0:
+                self.left[j] -= 1
+                if self.left[j] == 0 and j != len(self.opps) - 1:
+                    self.opps[j] = None
 
     def launch(gs: Games, secs: dict):
         """Send every waiting network's batch of `gs` to the GPU; `finish` plays the moves."""
@@ -390,7 +414,7 @@ def main(argv=None):
             tb = time.time()
             secs["pool"] += tb - ta
             if net == 0:
-                game = gs.base + np.asarray(gs.pool.games_of(ids.tolist()), np.int64)
+                game = gs.gid[np.asarray(gs.pool.games_of(ids.tolist()), np.int64)]
                 gs.pending.append((0, ids, game, views, offsets, rows,
                                    policy_launch(l.model, views, offsets, rows, device, dtype)))
                 secs["net"] += time.time() - tb
@@ -532,9 +556,11 @@ def main(argv=None):
                 if gs.pending:
                     finish(gs, secs)
                 for g in gs.pool.finished():
-                    ended[gs.base + g["game"]] = (g["winner"], g["how"], g["turns"], gs.tags[g["game"]])
+                    ended[int(gs.gid[g["game"]])] = (g["winner"], g["how"], g["turns"], gs.tags[g["game"]])
+                    gs.ended(g["game"])
+                if gs.pool.queued() < per_pool // 2:
+                    gs.top_up()
                 if gs.pool.pending() == 0:
-                    gs.renew()
                     continue
                 launch(gs, secs)
                 if job is not None and job.due(len(ended) / args.games_per_update):
