@@ -257,49 +257,82 @@ fn travel_cost(e: &Engine, out: &mut [i16]) {
 }
 
 /// `travel_cost` from the given units, over what the player to move has explored.
+///
+/// The cheapest cost over all units equals, per group of units that may enter the same terrain, one search from all of
+/// the group's tiles at once (they share the step costs), so there is one search per group rather than per unit. Each
+/// search is Dijkstra with a bucket per cost (steps cost 1 or 2), and as before it never extends a path from a tile
+/// that costs 29 or more to reach.
 pub(crate) fn travel_cost_from<'a>(e: &'a Engine, units: impl Iterator<Item = &'a engine::UnitState>, out: &mut [i16]) {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
+    const LIMIT: u8 = 29;
+    const NO: u8 = u8::MAX;
     let me = e.current_player();
     let tiles = &e.s.map.tiles;
     let cells = tiles.len();
     let side = (cells as f64).sqrt().round() as i32;
-    let explored: Vec<bool> = (0..cells).map(|i| e.is_explored(me, i)).collect();
-    let mut best = vec![u8::MAX; cells];
-    let mut dist = vec![u8::MAX; cells];
+    let mut groups: Vec<(Vec<i32>, Vec<usize>)> = Vec::new();
     for u in units {
         let Some(start) = e.tile_index(u.coordinates) else { continue };
         let allowed = e.allowed_terrain(u);
-        dist.fill(u8::MAX);
-        dist[start] = 0;
-        let mut heap = BinaryHeap::from([Reverse((0u8, start))]);
-        while let Some(Reverse((d, i))) = heap.pop() {
-            if d > dist[i] || d >= 29 {
-                continue;
-            }
-            for j in chebyshev_near(side, i, 1) {
-                let t = &tiles[j];
-                let step = if !explored[j] {
+        match groups.iter_mut().find(|(a, _)| *a == allowed) {
+            Some((_, starts)) => starts.push(start),
+            None => groups.push((allowed, vec![start])),
+        }
+    }
+    let mut best = vec![NO; cells];
+    if !groups.is_empty() {
+        let explored: Vec<bool> = (0..cells).map(|i| e.is_explored(me, i)).collect();
+        let mut step = vec![NO; cells];
+        let mut dist = vec![NO; cells];
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); usize::from(LIMIT) + 2];
+        for (allowed, starts) in &groups {
+            for (j, (s, t)) in step.iter_mut().zip(tiles).enumerate() {
+                *s = if !explored[j] {
                     1
                 } else if !allowed.contains(&t.terrain) {
-                    continue;
+                    NO
                 } else if !t.has_road && matches!(t.terrain, terrain::FOREST | terrain::MOUNTAIN) {
                     2
                 } else {
                     1
                 };
-                if d + step < dist[j] {
-                    dist[j] = d + step;
-                    heap.push(Reverse((d + step, j)));
-                }
             }
-        }
-        for (b, d) in best.iter_mut().zip(&dist) {
-            *b = (*b).min(*d);
+            dist.fill(NO);
+            for &s in starts {
+                dist[s] = 0;
+            }
+            buckets[0].extend(starts.iter().copied());
+            for d in 0..LIMIT {
+                let now = std::mem::take(&mut buckets[usize::from(d)]);
+                for &i in &now {
+                    if dist[i] != d {
+                        continue;  // reached more cheaply since it was queued
+                    }
+                    let (x, y) = ((i as i32) % side, (i as i32) / side);
+                    for ny in (y - 1).max(0)..=(y + 1).min(side - 1) {
+                        for nx in (x - 1).max(0)..=(x + 1).min(side - 1) {
+                            let j = (ny * side + nx) as usize;
+                            let s = step[j];
+                            if s != NO && d + s < dist[j] {
+                                dist[j] = d + s;
+                                buckets[usize::from(d + s)].push(j);
+                            }
+                        }
+                    }
+                }
+                let mut now = now;
+                now.clear();
+                buckets[usize::from(d)] = now;
+            }
+            for b in buckets.iter_mut() {
+                b.clear();
+            }
+            for (b, d) in best.iter_mut().zip(&dist) {
+                *b = (*b).min(*d);
+            }
         }
     }
     for (o, b) in out.iter_mut().zip(best) {
-        *o = if b == u8::MAX { 0 } else { i16::from(b.min(29)) + 1 };
+        *o = if b == NO { 0 } else { i16::from(b.min(LIMIT)) + 1 };
     }
 }
 
@@ -338,25 +371,55 @@ fn noise_cells(width: i32, players: i32) -> Vec<(i32, i32, (i32, i32), (i32, i32
 /// - Continents and pangea use the island generator (`is_valid_capital_location`): 2+ tiles from every edge, not
 ///   exactly 3 from an edge on either axis, and more than 3 tiles (2 on small maps) from another capital. When it
 ///   fails, the game falls back to the noise generator, so the noise rule is allowed too.
+#[cfg(test)]
 fn capital_possible(map: i32, width: i32, players: i32, x: i32, y: i32, mine: Option<(i32, i32)>) -> bool {
+    capital_guess(map, width, players, mine)(x, y)
+}
+
+/// `capital_possible` for every tile of one map: the grid cells worked out once, then a test per tile.
+fn capital_guess(map: i32, width: i32, players: i32, mine: Option<(i32, i32)>) -> impl Fn(i32, i32) -> bool {
     let cells = noise_cells(width, players);
-    let in_range = |r: (i32, i32), v: i32| v >= r.0 && v < r.1;
     let side = grid_side(players);
     let cell = width / side;
     let my_cell = mine.map(|(mx, my)| {
         cells.iter().position(|&(ox, oy, _, _)| mx >= ox && mx < ox + cell && my >= oy && my < oy + cell)
     });
-    let noise = cells.iter().enumerate().any(|(k, &(_, _, xr, yr))| {
-        in_range(xr, x) && in_range(yr, y) && my_cell.flatten() != Some(k)
-    });
-    if !matches!(map, 3 | 6) {
-        return noise;
-    }
-    let (ex, ey) = (x.min(width - 1 - x), y.min(width - 1 - y));
     let domain = (width - 1) / side;
     let radius = if domain >= 5 { 3 } else { 2 };
-    let far = mine.is_none_or(|(mx, my)| (mx - x).abs().max((my - y).abs()) > radius);
-    noise || (ex.min(ey) >= 2 && ex != 3 && ey != 3 && far)
+    move |x: i32, y: i32| {
+        let in_range = |r: (i32, i32), v: i32| v >= r.0 && v < r.1;
+        let noise = cells.iter().enumerate().any(|(k, &(_, _, xr, yr))| {
+            in_range(xr, x) && in_range(yr, y) && my_cell.flatten() != Some(k)
+        });
+        if !matches!(map, 3 | 6) {
+            return noise;
+        }
+        let (ex, ey) = (x.min(width - 1 - x), y.min(width - 1 - y));
+        let far = mine.is_none_or(|(mx, my)| (mx - x).abs().max((my - y).abs()) > radius);
+        noise || (ex.min(ey) >= 2 && ex != 3 && ey != 3 && far)
+    }
+}
+
+/// How many of `flags` are set within Chebyshev distance `r` of each tile of a `side` x `side` map (the tile itself
+/// included), from a summed-area table.
+fn near_counts(flags: &[bool], side: i32, r: i32) -> Vec<u16> {
+    let s = side as usize;
+    let mut sat = vec![0u16; (s + 1) * (s + 1)];
+    for y in 0..s {
+        let mut row = 0u16;
+        for x in 0..s {
+            row += u16::from(flags[y * s + x]);
+            sat[(y + 1) * (s + 1) + x + 1] = sat[y * (s + 1) + x + 1] + row;
+        }
+    }
+    (0..s * s)
+        .map(|i| {
+            let (x, y) = ((i % s) as i32, (i / s) as i32);
+            let (x0, x1) = ((x - r).max(0) as usize, ((x + r).min(side - 1) + 1) as usize);
+            let (y0, y1) = ((y - r).max(0) as usize, ((y + r).min(side - 1) + 1) as usize);
+            sat[y1 * (s + 1) + x1] + sat[y0 * (s + 1) + x0] - sat[y0 * (s + 1) + x1] - sat[y1 * (s + 1) + x0]
+        })
+        .collect()
 }
 
 pub(crate) fn chebyshev_near(side: i32, i: usize, r: i32) -> impl Iterator<Item = usize> {
@@ -385,23 +448,25 @@ pub fn planes(e: &Engine, hist: &History, steps: u8, out: &mut [i16]) {
         let (x, y) = ((i as i32) % side, (i as i32) / side);
         (x.min(side - 1 - x), y.min(side - 1 - y))
     };
+    let near_city = near_counts(&city_seen, side, 2);
+    let near_object = near_counts(&object_seen, side, 2);
     // seen resources with no city seen within 2 tiles: one is hidden near
     let mut orphan = vec![false; cells];
     for i in 0..cells {
         if explored[i] && e.get_resource(tiles[i].coordinates, me).is_some_and(|r| r != 0) {
-            orphan[i] = !chebyshev_near(side, i, 2).any(|j| city_seen[j]);
+            orphan[i] = near_city[i] == 0;
         }
     }
+    let near_orphans = near_counts(&orphan, side, 2);
+    let capital = capital_guess(map, side, players, my_capital);
     for i in 0..cells {
         let (ex, ey) = edge(i);
         if !explored[i] {
-            let near_object = chebyshev_near(side, i, 2).any(|j| object_seen[j]);
-            out[i] = i16::from(ex.min(ey) >= 1 && !near_object);
-            let near_city = chebyshev_near(side, i, 2).any(|j| city_seen[j]);
+            out[i] = i16::from(ex.min(ey) >= 1 && near_object[i] == 0);
             let (x, y) = ((i as i32) % side, (i as i32) / side);
-            out[cells + i] = i16::from(!near_city && capital_possible(map, side, players, x, y, my_capital));
+            out[cells + i] = i16::from(near_city[i] == 0 && capital(x, y));
         }
-        out[2 * cells + i] = chebyshev_near(side, i, 2).filter(|&j| orphan[j]).count() as i16;
+        out[2 * cells + i] = near_orphans[i] as i16;
     }
     if steps >= 2 {
         step2_planes(e, hist, &mut out[STEP1_PLANES * cells..(STEP1_PLANES + STEP2_PLANES) * cells]);
@@ -454,5 +519,145 @@ pub fn labels(e: &Engine, globals: &mut [i32], planes: &mut [i16]) {
         };
         planes[cells + i] = t.terrain as i16;
         planes[2 * cells + i] = if t.improvement == 0 { t.resource as i16 } else { 0 };
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    //! `cargo test --release --lib extras::timing -- --ignored --nocapture`: where the time of the extra inputs goes,
+    //! over positions from random games, and a hash of every output (unchanged by any speed-up).
+    use super::*;
+    use crate::view;
+    use std::time::{Duration, Instant};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn positions() -> Vec<(Engine, History)> {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut out = Vec::new();
+        for g in 0..60 {
+            let tribes = [2 + (g % 16) as i32, 2 + ((g * 7 + 3) % 16) as i32];
+            let tribes = if tribes[0] == tribes[1] { [tribes[0], 2 + (tribes[0] - 1) % 16] } else { tribes };
+            let Ok(mut e) = view::new_game(77_000_000 + g, 14, &tribes, 1 + (g % 6) as i32, 4) else { continue };
+            let mut hist = History::default();
+            let mut k = 0u32;
+            while !e.is_over() && e.s.current_turn < 40 && k < 4000 {
+                hist.update(&e);
+                let offer = view::offered(&e);
+                let moves: Vec<_> = offer.iter().filter_map(|(_, c)| *c).collect();
+                if moves.is_empty() {
+                    break;
+                }
+                if k % 5 == 0 {
+                    out.push((e.clone(), hist.clone()));
+                }
+                let c = moves[(rng.next() % moves.len() as u64) as usize];
+                e.apply_unchecked(c);
+                k += 1;
+            }
+        }
+        out
+    }
+
+    fn fnv(h: &mut u64, v: i64) {
+        *h = (*h ^ (v as u64)).wrapping_mul(0x100_0000_01b3);
+    }
+
+    #[test]
+    #[ignore]
+    fn time_extras() {
+        let pos = positions();
+        let cells = 14 * 14;
+        let n = pos.len() as u32;
+        let mut p = vec![0i16; EXTRA_PLANES * cells];
+        let mut g = vec![0i32; EXTRA_GLOBALS];
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let t = Instant::now();
+        for (e, h) in &pos {
+            h.globals(e, 2, &mut g);
+            planes(e, h, 2, &mut p);
+            for &v in &g {
+                fnv(&mut hash, i64::from(v));
+            }
+            for &v in &p {
+                fnv(&mut hash, i64::from(v));
+            }
+        }
+        let all = t.elapsed() / n;
+        let time = |f: &dyn Fn(&Engine, &History, &mut [i16]) | -> Duration {
+            let mut p = vec![0i16; EXTRA_PLANES * cells];
+            let t = Instant::now();
+            for (e, h) in &pos {
+                f(e, h, &mut p);
+            }
+            t.elapsed() / n
+        };
+        let globals2 = time(&|e, h, _| {
+            let mut g = vec![0i32; EXTRA_GLOBALS];
+            h.globals(e, 2, &mut g);
+        });
+        let step1 = time(&|e, h, p| planes(e, h, 1, p));
+        let step2 = time(&|e, h, p| step2_planes(e, h, &mut p[STEP1_PLANES * cells..(STEP1_PLANES + STEP2_PLANES) * cells]));
+        let travel = time(&|e, _, p| travel_cost(e, &mut p[..cells]));
+        let resources = time(&|e, _, p| {
+            let me = e.current_player();
+            for (i, t) in e.s.map.tiles.iter().enumerate() {
+                p[i] = i16::from(e.is_explored(me, i) && e.get_resource(t.coordinates, me).is_some_and(|r| r != 0));
+            }
+        });
+        let capital = time(&|e, _, p| {
+            let me = e.current_player();
+            let side = 14;
+            let tiles = &e.s.map.tiles;
+            let my_capital = tiles.iter().position(|t| t.capital_of == me).map(|c| ((c as i32) % side, (c as i32) / side));
+            let players = e.s.players.iter().filter(|p| p.id != NATURE && p.id != 0).count() as i32;
+            for i in 0..cells {
+                if !e.is_explored(me, i) {
+                    p[i] = i16::from(capital_possible(e.s.settings.map_preset, side, players, (i as i32) % side, (i as i32) / side, my_capital));
+                }
+            }
+        });
+        let units = time(&|e, _, p| {
+            let me = e.current_player();
+            for (i, t) in e.s.map.tiles.iter().enumerate() {
+                p[i] = i16::from(e.visible_unit_for(t.coordinates, me).is_some());
+            }
+        });
+        let tw = view::tech_width();
+        let mut tiles = vec![0i16; crate::view::TILE_PLANES * cells];
+        let (mut sc, mut pl, mut te) = (vec![0i32; crate::view::SCALAR_FIELDS], vec![0i64; crate::view::MAX_SEATS * crate::view::PLAYER_FIELDS], vec![0i16; tw.max(1)]);
+        let t = Instant::now();
+        for (e, _) in &pos {
+            view::write_view(e, &mut tiles, &mut sc, &mut pl, &mut te[..tw]);
+        }
+        let write_view = t.elapsed() / n;
+        let t = Instant::now();
+        let mut rows = 0usize;
+        for (e, _) in &pos {
+            rows += view::offered(e).len();
+        }
+        let offered = t.elapsed() / n;
+        let t = Instant::now();
+        for (e, _) in &pos {
+            rows += e.legal_commands().len();
+        }
+        let legal = t.elapsed() / n;
+        let t = Instant::now();
+        for (e, _) in &pos {
+            let _ = e.clone();
+        }
+        let clone = t.elapsed() / n;
+        println!("board view {write_view:?} | offered moves {offered:?} (engine's legal_commands {legal:?}) | engine clone {clone:?} | {rows} rows");
+        println!("{n} positions; per position: all {all:?} | globals {globals2:?} | step-1 planes {step1:?} | step-2 planes {step2:?} \
+                  (travel cost {travel:?}) | resource checks {resources:?} | capital guesses {capital:?} | unit lookups {units:?}");
+        println!("output hash {hash:016x}");
     }
 }
