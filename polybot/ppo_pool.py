@@ -34,7 +34,7 @@ import torch
 import torch.nn.functional as F
 
 from polybot import bench
-from polybot.agent import RESIGN, Agent, amp_dtype, load_model, raw_batch, raw_extras
+from polybot.agent import RESIGN, Agent, amp_dtype, load_model, raw_batch, raw_extras, to_device
 from polybot.imitate import atomic_save, write_json
 from polybot.model import segment_log_softmax
 
@@ -125,6 +125,7 @@ class Learner:
             ck = torch.load(last, map_location=device, weights_only=False)
             self.model.load_state_dict(ck["model"])
             self.opt.load_state_dict(ck["opt"])
+            cpu_steps(self.opt)
             self.scaler.load_state_dict(ck["scaler"])
             self.state = ck["state"]
         self.opponents = [Agent(init, device, temperature=1.0, name="clone")]
@@ -272,7 +273,18 @@ def track_best(l: Learner, after: int, score: float, args) -> None:
         l.state["stopped"] = after
 
 
+def cpu_steps(opt: torch.optim.Optimizer) -> None:
+    """Keep Adam's step counts on the CPU, where a fresh optimiser has them (a checkpoint loaded onto the GPU moves them
+    there, and reading them then waits for the GPU at every step)."""
+    for s in opt.state.values():
+        if isinstance(s.get("step"), torch.Tensor) and s["step"].device.type != "cpu" and not any(
+                g.get("fused") or g.get("capturable") for g in opt.param_groups):
+            s["step"] = s["step"].cpu()
+
+
 def update(l: Learner, ro: dict, adv, ret, args) -> dict:
+    """One pass of PPO over the positions `ro`. Nothing here waits for the GPU (copies go through pinned memory and the
+    statistics stay on the GPU until the end), so the CPU prepares the next minibatch while the GPU works."""
     model, device = l.model, l.device
     model.eval()
     n = len(ro["pick"])
@@ -291,7 +303,7 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
             m = len(idx)
             if "clone" in ro:  # the starting network's log-probs, recorded during play
                 move_rows = np.repeat(ro["offsets"][idx] - flat_start, c) + np.arange(int(c.sum()))
-                clone_lp = torch.from_numpy(ro["clone"][move_rows]).to(device).clamp(min=-1e4)
+                clone_lp = to_device(ro["clone"][move_rows], device).clamp(min=-1e4)
             xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
             with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
                 raw = (t, s, p, te, None, xg, xp)
@@ -304,9 +316,9 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
                                                move_pos, m).clamp(min=-1e4)
             logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
             logp = segment_log_softmax(logits, move_pos, m)
-            new = logp[torch.from_numpy(flat_start + ro["pick"][idx]).to(device)]
-            old = torch.from_numpy(ro["logp"][idx]).to(device)
-            a = torch.from_numpy(adv_t[idx]).to(device)
+            new = logp[to_device(flat_start + ro["pick"][idx], device)]
+            old = to_device(ro["logp"][idx], device)
+            a = to_device(adv_t[idx], device)
             ratio = torch.exp(new - old)
             pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
             prob = logp.exp()
@@ -317,7 +329,7 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
                                          torch.zeros_like(logp)), move_pos, m).mean()
             else:  # no KL term: the starting network is not run at all
                 kl = torch.zeros((), device=device)
-            v = F.binary_cross_entropy_with_logits(value.float(), torch.from_numpy(ret[idx]).to(device))
+            v = F.binary_cross_entropy_with_logits(value.float(), to_device(ret[idx], device))
             loss = pg + args.value_coef * v - args.ent_coef * ent + args.kl_coef * kl
             l.opt.zero_grad(set_to_none=True)
             l.scaler.scale(loss).backward()
@@ -326,13 +338,13 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
             l.scaler.step(l.opt)
             l.scaler.update()
             with torch.no_grad():
-                stats["pg"] += pg.item(); stats["v"] += v.item(); stats["ent"] += ent.item()
-                stats["kl_clone"] += kl.item()
-                stats["clipfrac"] += ((ratio - 1).abs() > args.clip).float().mean().item()
-                stats["approx_kl"] += (old - new).mean().item()
+                stats["pg"] += pg.detach(); stats["v"] += v.detach(); stats["ent"] += ent.detach()
+                stats["kl_clone"] += kl.detach()
+                stats["clipfrac"] += ((ratio - 1).abs() > args.clip).float().mean()
+                stats["approx_kl"] += (old - new).mean()
                 stats["n"] += 1
     k = max(stats.pop("n"), 1)
-    return {key: round(val / k, 4) for key, val in stats.items()}
+    return {key: round(float(val) / k, 4) for key, val in stats.items()}
 
 
 def main(argv=None):

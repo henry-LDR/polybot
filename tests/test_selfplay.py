@@ -69,3 +69,29 @@ def test_lead_averages_only_fresh_machines_and_counts_every_machines_games(tmp_p
     assert sum(r["games"] for r in reports.values()) == 3200
     avg = average(w(0), weights)
     assert avg["a"].tolist() == [4.0, 4.0] and int(avg["n"]) == 7
+
+
+def test_store_hands_back_what_a_plain_list_would_over_many_updates():
+    rng = np.random.default_rng(3)
+    st, plain, live, nxt, pos = Store(), [], set(), 0, 0
+    for _ in range(60):
+        for _ in range(rng.integers(1, 4)):  # a batch of positions from some of the games being played
+            while len(live) < 12:
+                live.add(nxt); nxt += 1
+            gs = sorted(rng.choice(sorted(live), size=rng.integers(1, 10)).tolist())
+            p = part(gs, pos)
+            pos += len(gs)
+            st.add(p)
+            plain.append(p)
+        ended = np.array(sorted(rng.choice(sorted(live), size=rng.integers(0, 5), replace=False).tolist()), np.int64)
+        live -= set(ended.tolist())
+        got = st.take(ended)
+        want = [subset(p, np.flatnonzero(np.isin(p["game"], ended))) for p in plain]
+        want = join([w for w in want if len(w["game"])])
+        plain = [subset(p, np.flatnonzero(~np.isin(p["game"], ended))) for p in plain]
+        if not len(ended) or not len(want):
+            assert got == {} or len(got["game"]) == 0
+            continue
+        assert got["pos"].tolist() == want["pos"].tolist()
+        check_rows(got)
+        assert len(st) == sum(len(p["game"]) for p in plain)

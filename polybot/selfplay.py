@@ -53,7 +53,7 @@ import torch
 from polybot import bench
 from polybot.agent import Agent, amp_dtype, load_model
 from polybot.imitate import atomic_save, write_json
-from polybot.ppo_pool import MAPS, TRIBES, gae, policy_finish, policy_launch, update
+from polybot.ppo_pool import MAPS, TRIBES, cpu_steps, gae, policy_finish, policy_launch, update
 
 RAGGED = ("offsets", "rows")
 
@@ -84,30 +84,39 @@ def join(parts: list[dict]) -> dict:
 
 
 class Store:
-    """Positions of games still being played, in the order they were played, until their games end."""
+    """Positions of games still being played, in the order they were played, until their games end.
+
+    A part whose games end only in part keeps its arrays, with the positions still to come marked; it is copied down to
+    those only once fewer than half are left, so each position is copied about once rather than at every update."""
 
     def __init__(self):
-        self.parts: list[dict] = []
+        self.parts: list[list] = []  # [part, positions not yet taken (None: all)]
 
     def add(self, part: dict):
         if len(part["game"]):
-            self.parts.append(part)
+            self.parts.append([part, None])
 
     def __len__(self):
-        return sum(len(p["game"]) for p in self.parts)
+        return sum(len(p["game"]) if left is None else int(left.sum()) for p, left in self.parts)
 
     def take(self, games: np.ndarray) -> dict:
         """Remove and return (joined) the positions of `games`."""
         got, keep = [], []
-        for p in self.parts:
+        for p, left in self.parts:
             hit = np.isin(p["game"], games)
+            if left is not None:
+                hit &= left
             if hit.all():
                 got.append(p)
-            elif hit.any():
+                continue
+            if hit.any():
                 got.append(subset(p, np.flatnonzero(hit)))
-                keep.append(subset(p, np.flatnonzero(~hit)))
-            else:
-                keep.append(p)
+                left = ~hit if left is None else left & ~hit
+            if left is not None and not left.any():
+                continue
+            if left is not None and 2 * int(left.sum()) < len(left):
+                p, left = subset(p, np.flatnonzero(left)), None
+            keep.append([p, left])
         self.parts = keep
         return join(got)
 
@@ -131,6 +140,7 @@ class Learner:
             ck = torch.load(last, map_location=device, weights_only=False)
             self.model.load_state_dict(ck["model"])
             self.opt.load_state_dict(ck["opt"])
+            cpu_steps(self.opt)
             self.scaler.load_state_dict(ck["scaler"])
             self.state = ck["state"]
         self.model.eval()
