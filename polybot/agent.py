@@ -35,15 +35,20 @@ def raw_batch(views, offsets, rows, slots: np.ndarray, device):
     counts = ends - starts
     total = int(counts.sum())
     flat_start = np.concatenate([[0], np.cumsum(counts)[:-1]])
-    move_rows = np.repeat(starts - flat_start, counts) + np.arange(total)
-    move_pos = np.repeat(np.arange(len(slots)), counts)
+    every = len(slots) == len(tiles) and (len(slots) == 0 or (slots[0] == 0 and slots[-1] == len(slots) - 1))
 
     def t(a, dt=None):
-        a = torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt)))
+        a = torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt, copy=False)))
         return a.to(device, non_blocking=True)
 
+    move_pos = torch.repeat_interleave(torch.arange(len(slots), device=device),
+                                       torch.from_numpy(counts.astype(np.int64)).to(device))
+    if every:  # every position in order (a pool's batch): no gathering copies
+        moves = t(rows[offsets[0]:offsets[0] + total]).long()
+        return (t(tiles), t(scalars), t(players, np.int32), t(tech), moves, move_pos, counts, flat_start)
+    move_rows = np.repeat(starts - flat_start, counts) + np.arange(total)
     return (t(tiles[slots]), t(scalars[slots]), t(players[slots], np.int32), t(tech[slots]),
-            t(rows[move_rows], np.int64), t(move_pos, np.int64), counts, flat_start)
+            t(rows[move_rows]).long(), move_pos, counts, flat_start)
 
 
 def raw_extras(views, slots: np.ndarray, device):
@@ -51,6 +56,9 @@ def raw_extras(views, slots: np.ndarray, device):
     if len(views) < 6:
         return None, None
     xg, xp = views[4], views[5]
+    if len(slots) == len(xg) and (len(slots) == 0 or (slots[0] == 0 and slots[-1] == len(slots) - 1)):
+        return (torch.from_numpy(np.ascontiguousarray(xg)).to(device, non_blocking=True),
+                torch.from_numpy(np.ascontiguousarray(xp)).to(device, non_blocking=True))
     return (torch.from_numpy(np.ascontiguousarray(xg[slots])).to(device, non_blocking=True),
             torch.from_numpy(np.ascontiguousarray(xp[slots])).to(device, non_blocking=True))
 

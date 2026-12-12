@@ -1,0 +1,339 @@
+"""Self-play at scale for one network: thousands of games at once, learning as games finish.
+
+    python -m polybot.selfplay --init runs/step2/ppo/attention/ckpt_final.pt --out runs/selfplay --games 1000000
+
+polybot/ppo_pool.py plays a round of 64 games per network, waits for every one of them to end, then learns; each
+network call then sees a few dozen positions and the machine mostly waits. Here one network keeps `--concurrent` games
+going at all times (a new game starts as soon as one ends), and each time `--games-per-update` games have ended it
+learns from them while the other games carry on with the updated network: their earlier moves keep the
+log-probabilities they were played with, and PPO's clipped ratio accounts for the difference.
+
+Games: Might, 14 x 14, tribes and map drawn per game. A `--pool-frac` share is against a frozen opponent (the starting
+network, plus a snapshot every `--snapshot-every` updates, the latest `--max-opponents` of them), where only the
+learner's seat is training data; the rest is self-play with both seats as training data. A `--train-frac` share of the
+learner's positions is kept for training (every position still counts for the advantages), which saves memory and
+time per game. Reward: 1 for a win, 0 for a loss, 0.5 when the game reaches `--max-turns` or the action limit.
+Loss as in ppo_pool: clipped PPO, BCE of the value against the lambda-return, an entropy bonus, and KL(learner ||
+starting network) over each position's legal moves (the starting network's log-probs are computed in the update).
+
+Every `--bench-every` updates the network plays `--bench-seeds` x 2 games against Crazy (seeds from
+`--bench-seed-base`, apart from the arena's); a new best score saves ckpt_best.pt. It stops after `--games` games,
+`--hours` hours, or (with --patience) that many benchmarks in a row without a new best, and finishes with the best
+weights as ckpt_final.pt and a benchmark on the arena's seeds.
+
+Writes to --out: metrics.jsonl (one line per update), ckpt_last.pt (every update: model, optimiser, progress),
+snap_NNNN.pt, ckpt_best.pt, ckpt_final.pt, progress.json, DONE. Run the same command again after an interruption and
+it resumes after the last update (games that were still being played are dropped).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import time
+
+import numpy as np
+import torch
+
+from polybot import bench
+from polybot.agent import Agent, amp_dtype, load_model
+from polybot.imitate import atomic_save, write_json
+from polybot.ppo_pool import MAPS, TRIBES, gae, policy, update
+
+RAGGED = ("offsets", "rows")
+
+
+def subset(part: dict, k: np.ndarray) -> dict:
+    """Positions `k` of a part: its per-position arrays, plus its move rows and offsets when it has them."""
+    out = {key: v[k] for key, v in part.items() if key not in RAGGED}
+    if "offsets" in part:
+        off = part["offsets"]
+        starts, counts = off[k], off[k + 1] - off[k]
+        total = int(counts.sum())
+        first = np.repeat(np.cumsum(counts) - counts, counts)
+        out["rows"] = part["rows"][np.repeat(starts, counts) + np.arange(total) - first]
+        out["offsets"] = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    return out
+
+
+def join(parts: list[dict]) -> dict:
+    """One part from several (offsets renumbered)."""
+    if not parts:
+        return {}
+    out = {key: np.concatenate([p[key] for p in parts]) for key in parts[0] if key not in RAGGED}
+    if "offsets" in parts[0]:
+        out["rows"] = np.concatenate([p["rows"] for p in parts])
+        counts = np.concatenate([np.diff(p["offsets"]) for p in parts])
+        out["offsets"] = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    return out
+
+
+class Store:
+    """Positions of games still being played, in the order they were played, until their games end."""
+
+    def __init__(self):
+        self.parts: list[dict] = []
+
+    def add(self, part: dict):
+        if len(part["game"]):
+            self.parts.append(part)
+
+    def __len__(self):
+        return sum(len(p["game"]) for p in self.parts)
+
+    def take(self, games: np.ndarray) -> dict:
+        """Remove and return (joined) the positions of `games`."""
+        got, keep = [], []
+        for p in self.parts:
+            hit = np.isin(p["game"], games)
+            if hit.all():
+                got.append(p)
+            elif hit.any():
+                got.append(subset(p, np.flatnonzero(hit)))
+                keep.append(subset(p, np.flatnonzero(~hit)))
+            else:
+                keep.append(p)
+        self.parts = keep
+        return join(got)
+
+
+class Learner:
+    """The network being trained, the frozen starting network (for the KL term), the optimiser and progress."""
+
+    def __init__(self, args, device, dtype):
+        self.name, self.device, self.dtype, self.dir = "learner", device, dtype, args.out
+        self.model, ck = load_model(args.init, device)
+        self.clone, _ = load_model(args.init, device)
+        self.clone.eval()
+        self.config = ck["config"]
+        self.ck_args = dict(ck.get("args", {})) | {"selfplay": vars(args)}
+        self.opt = torch.optim.AdamW(self.model.parameters(), lr=args.lr, weight_decay=0.0)
+        self.scaler = torch.amp.GradScaler("cuda", enabled=dtype == torch.float16)
+        self.state = {"update": 0, "games": 0, "games_started": 0, "positions": 0, "trained": 0, "snapshots": [],
+                      "secs": 0.0}
+        last = os.path.join(self.dir, "ckpt_last.pt")
+        if os.path.exists(last):
+            ck = torch.load(last, map_location=device, weights_only=False)
+            self.model.load_state_dict(ck["model"])
+            self.opt.load_state_dict(ck["opt"])
+            self.scaler.load_state_dict(ck["scaler"])
+            self.state = ck["state"]
+        self.model.eval()
+
+    def save(self, which: str):
+        atomic_save({"model": self.model.state_dict(), "opt": self.opt.state_dict(), "scaler": self.scaler.state_dict(),
+                     "state": self.state, "config": self.config, "args": self.ck_args},
+                    os.path.join(self.dir, f"{which}.pt"))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--init", required=True, help="checkpoint to start from (and to stay close to, with --kl-coef)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--games", type=int, default=1_000_000, help="stop after this many finished games")
+    ap.add_argument("--hours", type=float, default=0.0, help="also stop after this many hours of this run (0: no limit)")
+    ap.add_argument("--concurrent", type=int, default=2048, help="games played at once")
+    ap.add_argument("--chunk", type=int, default=8, help="games set up per batch of games, in units of --concurrent")
+    ap.add_argument("--games-per-update", type=int, default=512)
+    ap.add_argument("--train-frac", type=float, default=0.5, help="share of the learner's positions trained on")
+    ap.add_argument("--pool-frac", type=float, default=0.5, help="share of games against a frozen opponent")
+    ap.add_argument("--snapshot-every", type=int, default=50, help="updates between snapshots added as opponents")
+    ap.add_argument("--max-opponents", type=int, default=4, help="latest snapshots kept as opponents, besides the start")
+    ap.add_argument("--lr", type=float, default=5e-5)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--minibatch", type=int, default=1024)
+    ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--lam", type=float, default=0.95)
+    ap.add_argument("--value-coef", type=float, default=0.5)
+    ap.add_argument("--ent-coef", type=float, default=0.005)
+    ap.add_argument("--kl-coef", type=float, default=0.02)
+    ap.add_argument("--max-turns", type=int, default=50)
+    ap.add_argument("--action-limit", type=int, default=3000)
+    ap.add_argument("--bench-every", type=int, default=20, help="updates between benchmarks against Crazy")
+    ap.add_argument("--bench-seeds", type=int, default=100)
+    ap.add_argument("--bench-seed-base", type=int, default=950_000)
+    ap.add_argument("--final-bench-seeds", type=int, default=100, help="x2 games on the arena's seeds at the end")
+    ap.add_argument("--patience", type=int, default=0,
+                    help="stop after this many benchmarks in a row without a new best (0: never)")
+    ap.add_argument("--workers", type=int, default=0, help="Rust threads (0: every core)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed-base", type=int, default=40_000_000, help="first game seed (apart from other stages')")
+    args = ap.parse_args(argv)
+
+    import polybot_core as core
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cudnn.benchmark = True
+    dtype = amp_dtype(device)
+    os.makedirs(args.out, exist_ok=True)
+    l = Learner(args, device, dtype)
+    st = l.state
+    progress_path = os.path.join(args.out, "progress.json")
+    progress = json.load(open(progress_path)) if os.path.exists(progress_path) else {}
+    log = open(os.path.join(args.out, "metrics.jsonl"), "a")
+    steps = int(l.model.cfg.extras or 0)
+    kw = {"extras": steps} if steps else {}
+    print(json.dumps({"device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+                      "precision": str(dtype or "fp32"), "cpus": os.cpu_count(), "resume_from_update": st["update"],
+                      "games_done": st["games"]}), flush=True)
+
+    def opponents() -> list[Agent]:
+        snaps = st["snapshots"][-args.max_opponents:] if args.max_opponents else []
+        return [Agent(args.init, device, temperature=1.0, name="start")] + \
+            [Agent(os.path.join(args.out, s), device, temperature=1.0, name=s) for s in snaps]
+
+    def benchmark(seeds: int, seed_base: int) -> dict:
+        return bench.vs_ai({"learner": Agent(None, device, model=l.model, name="learner")}, seeds=seeds,
+                           seed_base=seed_base, workers=args.workers)["learner"]
+
+    def note_best(after: int, score: float) -> bool:
+        """Keep the best benchmark's weights; True when --patience says to stop."""
+        best = st.get("best")
+        if best is None or score > best["score"]:
+            st["best"], st["since_best"] = {"update": after, "score": score}, 0
+            l.save("ckpt_best")
+            return False
+        st["since_best"] = st.get("since_best", 0) + 1
+        return bool(args.patience) and st["since_best"] >= args.patience
+
+    if st["update"] == 0 and args.bench_seeds and "start_bench" not in progress:
+        progress["start_bench"] = benchmark(args.bench_seeds, args.bench_seed_base)
+        note_best(0, progress["start_bench"]["score"])
+        print(json.dumps({"update": 0, "vs_crazy": progress["start_bench"]}), flush=True)
+        write_json(progress, progress_path)
+
+    def new_pool():
+        """The next batch of games: (pool, global index of its first game, per game (learner seat or 0, opponent))."""
+        opps = opponents() if args.pool_frac > 0 else []
+        base, games, tags = st["games_started"], [], []
+        for i in range(args.chunk * args.concurrent):
+            r = random.Random(f"selfplay-{args.seed}-{base + i}")
+            tribes, mp = r.sample(TRIBES, 2), r.choice(MAPS)
+            if opps and r.random() < args.pool_frac:
+                j, me = r.randrange(len(opps)), r.choice((1, 2))
+                seats = ["net:0", f"net:{j + 1}"] if me == 1 else [f"net:{j + 1}", "net:0"]
+                tags.append((me, opps[j].name))
+            else:
+                seats = ["net:0", "net:0"]
+                tags.append((0, "self"))
+            games.append((args.seed_base + base + i, tribes, mp, seats))
+        st["games_started"] = base + len(games)
+        pool = core.Pool(games, slots=args.concurrent, max_turns=args.max_turns, action_limit=args.action_limit,
+                         workers=args.workers, **kw)
+        return pool, base, tags, opps
+
+    meta, obs = Store(), Store()
+    rng = np.random.default_rng(args.seed * 1_000_003 + st["update"])
+    order = 0  # running position number (sorts positions within a game)
+    ended: dict[int, tuple] = {}  # global game -> (winner, how, turns, tag), not yet learnt from
+    t_start, t_last, play_secs = time.time(), time.time(), 0.0
+    pool, base, tags, opps = new_pool()
+    stop = None
+    while stop is None:
+        t0 = time.time()
+        while len(ended) < args.games_per_update:
+            for g in pool.finished():
+                ended[base + g["game"]] = (g["winner"], g["how"], g["turns"], tags[g["game"]])
+            if pool.pending() == 0:
+                pool, base, tags, opps = new_pool()
+                continue
+            waiting = pool.waiting()
+            if not waiting:
+                raise RuntimeError("games are pending but no network has a position waiting")
+            for net in waiting:
+                ids, tiles, scalars, players, tech, offsets, rows = pool.observe(net)
+                n = len(ids)
+                if n == 0:
+                    continue
+                views = (tiles, scalars, players, tech) + (pool.extras(net) if steps else ())
+                if net == 0:
+                    pick, logp, value = policy(l.model, views, offsets, rows, device, dtype, sample=True)
+                    game = base + np.asarray(pool.games_of(ids.tolist()), np.int64)
+                    seat = scalars[:, 0].astype(np.int64)
+                    pos = np.arange(order, order + n, dtype=np.int64)
+                    order += n
+                    meta.add({"game": game, "seat": seat, "order": pos, "value": value})
+                    part = {"game": game, "order": pos, "tiles": tiles, "scalars": scalars,
+                            "players": players.astype(np.int32), "tech": tech, "pick": pick, "logp": logp,
+                            "offsets": offsets, "rows": rows}
+                    if steps:
+                        part["xg"], part["xp"] = views[4], views[5]
+                    if args.train_frac < 1:
+                        part = subset(part, np.flatnonzero(rng.random(n) < args.train_frac))
+                    obs.add(part)
+                else:
+                    pick, _ = opps[net - 1].act(views, offsets, rows, np.arange(n))
+                pool.act(ids.tolist(), pick.tolist())
+        play = time.time() - t0
+        play_secs += play
+
+        # learn from the games that ended
+        t1 = time.time()
+        done = np.array(sorted(ended), np.int64)
+        m, o = meta.take(done), obs.take(done)
+        result = {}
+        for gid, (winner, *_rest) in ended.items():
+            for s in (1, 2):
+                result[(gid, s)] = 0.5 if winner == 0 else float(winner == s)
+        adv_all, ret_all = gae({"pick": m["order"], "game": m["game"], "seat": m["seat"], "order": m["order"],
+                                "value": m["value"]}, result, args.lam)
+        at = np.searchsorted(m["order"], o["order"]) if o else np.zeros(0, np.int64)
+        stats = update(l, o, adv_all[at], ret_all[at], args) if len(at) >= args.minibatch // 4 else {}
+        learn = time.time() - t1
+
+        u = st["update"] = st["update"] + 1
+        vs = [v for v in ended.values() if v[3][0] != 0]
+        won = sum(1 for v in vs if v[0] == v[3][0])
+        lost = sum(1 for v in vs if v[0] not in (0, v[3][0]))
+        st["games"] += len(ended)
+        st["positions"] += len(m["order"])
+        st["trained"] += len(at)
+        now = time.time()
+        st["secs"] += now - t_last
+        rec = {"update": u, "games": st["games"], "positions": len(m["order"]), "trained": len(at),
+               "play_secs": round(play, 1), "learn_secs": round(learn, 1),
+               "games_per_s": round(len(ended) / (now - t_last), 2), "in_flight": len(meta),
+               "vs_pool_won": won, "vs_pool_lost": lost, "vs_pool_games": len(vs),
+               "turn_limit": sum(v[1] == "turn limit" for v in ended.values()),
+               "mean_turns": round(float(np.mean([v[2] for v in ended.values()])), 1),
+               "mean_return": round(float(np.mean(ret_all)), 3)} | stats
+        ended = {}
+        if args.bench_every and u % args.bench_every == 0 and args.bench_seeds:
+            t2 = time.time()
+            rec["vs_crazy"] = benchmark(args.bench_seeds, args.bench_seed_base)
+            rec["bench_secs"] = round(time.time() - t2, 1)
+            if note_best(u, rec["vs_crazy"]["score"]):
+                stop = f"no new best in {args.patience} benchmarks"
+        if "best" in st:
+            rec["best_update"], rec["best_score"] = st["best"]["update"], st["best"]["score"]
+        if args.snapshot_every and u % args.snapshot_every == 0:
+            path = f"snap_{u:04d}.pt"
+            l.save(path[:-3])
+            st["snapshots"].append(path)
+        if st["games"] >= args.games:
+            stop = f"{st['games']} games"
+        elif args.hours and time.time() - t_start >= args.hours * 3600:
+            stop = f"{args.hours} hours"
+        t_last = time.time()
+        l.save("ckpt_last")
+        print(json.dumps(rec), file=log, flush=True)
+        print(json.dumps(rec), flush=True)
+        progress["latest"] = rec
+        write_json(progress, progress_path)
+
+    best = os.path.join(args.out, "ckpt_best.pt")
+    if os.path.exists(best):  # finish with the best weights, not the last
+        l.model.load_state_dict(torch.load(best, map_location=device, weights_only=False)["model"])
+        st["final"] = f"best, after update {st['best']['update']}"
+    l.save("ckpt_final")
+    progress["stopped"] = stop
+    if args.final_bench_seeds and "final_bench" not in progress:
+        progress["final_bench"] = benchmark(args.final_bench_seeds, bench.SEED_BASE)
+        print(json.dumps({"final": True, "vs_crazy": progress["final_bench"]}), flush=True)
+    write_json(progress, progress_path)
+    open(os.path.join(args.out, "DONE"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+if __name__ == "__main__":
+    main()

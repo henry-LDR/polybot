@@ -274,13 +274,20 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
             if len(idx) < args.minibatch // 4:
                 continue
             t, s, p, te, moves, move_pos, c, flat_start = raw_batch(views, ro["offsets"], ro["rows"], idx, device)
-            move_rows = np.repeat(ro["offsets"][idx] - flat_start, c) + np.arange(int(c.sum()))
-            clone_lp = torch.from_numpy(ro["clone"][move_rows]).to(device).clamp(min=-1e4)
             m = len(idx)
+            if "clone" in ro:  # the starting network's log-probs, recorded during play
+                move_rows = np.repeat(ro["offsets"][idx] - flat_start, c) + np.arange(int(c.sum()))
+                clone_lp = torch.from_numpy(ro["clone"][move_rows]).to(device).clamp(min=-1e4)
             xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
             with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
                 x, g = features(t, s, p, te, None, xg, xp, version=model.cfg.extras)
                 logits, value = model(x, g, moves, move_pos)
+                if "clone" not in ro:  # else computed here, on the same batch (polybot.selfplay)
+                    with torch.no_grad():
+                        clone_logits, _ = l.clone(x, g, moves, move_pos)
+            if "clone" not in ro:
+                clone_lp = segment_log_softmax(clone_logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4),
+                                               move_pos, m).clamp(min=-1e4)
             logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
             logp = segment_log_softmax(logits, move_pos, m)
             new = logp[torch.from_numpy(flat_start + ro["pick"][idx]).to(device)]
