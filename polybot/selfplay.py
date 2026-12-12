@@ -18,10 +18,11 @@ against the lambda-return, an entropy bonus, and KL(learner || starting network)
 starting network's log-probs are computed in the update).
 
 Play keeps the CPU and the GPU busy at once: the games are split into `--pools` batches, and while the GPU works out
-the learner's moves for one batch, the CPU steps the others. With `--overlap` (the default on one machine) the learning
-on one round's games runs in a thread while the next round is played, so the GPU is not left idle during either: play
-uses a copy of the network that takes the new weights when that learning is done, one update behind (PPO's clipped
-ratio, against the log-probs recorded in play, accounts for the lag).
+the learner's moves for one batch, the CPU steps the others. With `--overlap` (the default on one machine) the update
+on one round's games is not run on its own but a minibatch at a time between the play steps of the next round, paced
+to finish by 80% of it, so the GPU is not left idle during either; play then uses weights at most one update behind
+(PPO's clipped ratio, against the log-probs recorded in play, accounts for that). It is all one thread: nothing in the
+update waits for the GPU, so a step only queues its work there.
 
 Every `--bench-every` updates the network plays `--bench-seeds` x 2 games against Crazy (seeds from
 `--bench-seed-base`, apart from the arena's); a new best score saves ckpt_best.pt. It stops after `--games` games,
@@ -48,7 +49,6 @@ import json
 import os
 import random
 import re
-import threading
 import time
 
 import numpy as np
@@ -57,7 +57,7 @@ import torch
 from polybot import bench
 from polybot.agent import Agent, amp_dtype, load_model
 from polybot.imitate import atomic_save, write_json
-from polybot.ppo_pool import MAPS, TRIBES, cpu_steps, gae, policy_finish, policy_launch, update
+from polybot.ppo_pool import MAPS, TRIBES, cpu_steps, gae, policy_finish, policy_launch, update_steps
 
 RAGGED = ("offsets", "rows")
 
@@ -168,7 +168,7 @@ def main(argv=None):
                     help="games set up at a time per batch, in units of its share of --concurrent")
     ap.add_argument("--games-per-update", type=int, default=512)
     ap.add_argument("--overlap", type=int, default=1,
-                    help="1: learn from each round in a thread while the next is played (one machine only); 0: in turn")
+                    help="1: learn from each round between the play steps of the next (one machine only); 0: in turn")
     ap.add_argument("--train-frac", type=float, default=0.25, help="share of the learner's positions trained on")
     ap.add_argument("--pool-frac", type=float, default=0.5, help="share of games against a frozen opponent")
     ap.add_argument("--snapshot-every", type=int, default=50, help="updates between snapshots added as opponents")
@@ -221,12 +221,6 @@ def main(argv=None):
             l.clone.fast()
     together = bool(args.sync_dir)
     overlap = bool(args.overlap) and not together
-    play_model = l.model  # the network playing: the learner itself, or with --overlap a copy one update behind
-    if overlap:
-        play_model, _ = load_model(args.init, device)
-        play_model.load_state_dict(l.model.state_dict())
-        if compiled:
-            play_model.fast()
     progress_path = os.path.join(args.out, "progress.json")
     progress = json.load(open(progress_path)) if os.path.exists(progress_path) else {}
     log = open(os.path.join(args.out, "metrics.jsonl"), "a")
@@ -394,7 +388,7 @@ def main(argv=None):
             if net == 0:
                 game = gs.base + np.asarray(gs.pool.games_of(ids.tolist()), np.int64)
                 gs.pending.append((0, ids, game, views, offsets, rows,
-                                   policy_launch(play_model, views, offsets, rows, device, dtype)))
+                                   policy_launch(l.model, views, offsets, rows, device, dtype)))
                 secs["net"] += time.time() - tb
             else:  # sampled at temperature 1, as Agent(temperature=1.0) would
                 gs.pending.append((net, ids, None, None, None, None,
@@ -438,20 +432,40 @@ def main(argv=None):
     t_start, t_last, play_secs = time.time(), time.time(), 0.0
     batches = [Games() for _ in range(args.pools)]
 
-    def learn(o: dict, adv, ret, out: dict):
-        """One update from a round's positions; the time and the statistics (or the error) go into `out`."""
-        t1 = time.time()
-        try:
-            out["stats"] = update(l, o, adv, ret, args) if len(adv) >= args.minibatch // 4 else {}
-        except BaseException as e:  # raised again in the main thread
-            out["error"] = e
-        out["secs"] = time.time() - t1
+    class Learning:
+        """The update on one round's positions (`rnd` describes the round), run a minibatch at a time."""
+
+        def __init__(self, o: dict, adv, ret, rnd: dict):
+            n, mb = len(adv), args.minibatch
+            self.rnd, self.secs, self.done = rnd, 0.0, 0
+            self.total = args.epochs * sum(1 for k in range(0, n, mb) if min(mb, n - k) >= mb // 4)
+            self.steps = update_steps(l, o, adv, ret, args) if self.total else None
+            self.stats = None if self.total else {}
+
+        def step(self):
+            if self.stats is not None:
+                return
+            t1 = time.time()
+            try:
+                next(self.steps)
+                self.done += 1
+            except StopIteration as end:
+                self.stats = end.value
+            self.secs += time.time() - t1
+
+        def due(self, frac: float) -> bool:
+            """Whether to take a step now, `frac` of the way through the round being played."""
+            return self.stats is None and self.done < self.total * min(1.0, frac / 0.8) + 1
+
+        def finish(self) -> dict:
+            t1 = time.time()
+            while self.stats is None:
+                self.step()
+            return {"stats": self.stats, "secs": self.secs, "wait": time.time() - t1}
 
     def updated(rnd: dict, out: dict):
         """After the learning on round `rnd`: count it, benchmark, snapshot, save; returns why to stop, or None."""
         nonlocal t_last
-        if "error" in out:
-            raise out["error"]
         ended, m, at, ret_all, secs = rnd["ended"], rnd["m"], rnd["at"], rnd["ret_all"], rnd["secs"]
         stop = None
         u = st["update"] = st["update"] + 1
@@ -504,7 +518,7 @@ def main(argv=None):
         write_json(progress, progress_path)
         return stop
 
-    job = None  # with --overlap: the learning still running (thread, its output, its round)
+    job = None  # with --overlap: the update on the last round, still being run between play steps
     stop = None
     while stop is None:
         t0 = time.time()
@@ -519,6 +533,8 @@ def main(argv=None):
                     gs.renew()
                     continue
                 launch(gs, secs)
+                if job is not None and job.due(len(ended) / args.games_per_update):
+                    job.step()  # queued on the GPU behind this batch; the CPU goes on to the other batch
         for gs in batches:  # every position played so far is stored before learning
             if gs.pending:
                 finish(gs, secs)
@@ -538,21 +554,13 @@ def main(argv=None):
         rnd = {"ended": ended, "m": m, "at": at, "ret_all": ret_all, "play": play, "secs": secs}
         ended = {}
         if not overlap:
-            out: dict = {}
-            learn(o, adv_all[at], ret_all[at], out)
-            stop = updated(rnd, out)
+            stop = updated(rnd, Learning(o, adv_all[at], ret_all[at], rnd).finish())
             continue
-        if job is not None:  # the previous round's learning: wait for it, count it, and play on with its weights
-            t2 = time.time()
-            job[0].join()
-            job[1]["wait"] = time.time() - t2
-            stop = updated(job[2], job[1])
-            play_model.load_state_dict(l.model.state_dict())
+        if job is not None:  # the previous round's update: finish it, count it, save
+            stop = updated(job.rnd, job.finish())
             job = None
         if stop is None:  # this round's games are dropped when stopping, as an interrupted run drops its games
-            out = {}
-            job = (threading.Thread(target=learn, args=(o, adv_all[at], ret_all[at], out), daemon=True), out, rnd)
-            job[0].start()
+            job = Learning(o, adv_all[at], ret_all[at], rnd)
 
     if together and args.machine == 0:
         open(stop_file, "w").write(f"{stop}\n")

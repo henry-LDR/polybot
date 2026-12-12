@@ -285,6 +285,17 @@ def cpu_steps(opt: torch.optim.Optimizer) -> None:
 def update(l: Learner, ro: dict, adv, ret, args) -> dict:
     """One pass of PPO over the positions `ro`. Nothing here waits for the GPU (copies go through pinned memory and the
     statistics stay on the GPU until the end), so the CPU prepares the next minibatch while the GPU works."""
+    steps = update_steps(l, ro, adv, ret, args)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def update_steps(l: Learner, ro: dict, adv, ret, args):
+    """`update` one minibatch at a time: yields after each optimiser step and returns the statistics at the end, so
+    the caller can run other work (play) between the steps."""
     model, device = l.model, l.device
     model.eval()
     n = len(ro["pick"])
@@ -343,6 +354,7 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
                 stats["clipfrac"] += ((ratio - 1).abs() > args.clip).float().mean()
                 stats["approx_kl"] += (old - new).mean()
                 stats["n"] += 1
+            yield
     k = max(stats.pop("n"), 1)
     return {key: round(float(val) / k, 4) for key, val in stats.items()}
 
