@@ -18,7 +18,10 @@ against the lambda-return, an entropy bonus, and KL(learner || starting network)
 starting network's log-probs are computed in the update).
 
 Play keeps the CPU and the GPU busy at once: the games are split into `--pools` batches, and while the GPU works out
-the learner's moves for one batch, the CPU steps the others.
+the learner's moves for one batch, the CPU steps the others. With `--overlap` (the default on one machine) the learning
+on one round's games runs in a thread while the next round is played, so the GPU is not left idle during either: play
+uses a copy of the network that takes the new weights when that learning is done, one update behind (PPO's clipped
+ratio, against the log-probs recorded in play, accounts for the lag).
 
 Every `--bench-every` updates the network plays `--bench-seeds` x 2 games against Crazy (seeds from
 `--bench-seed-base`, apart from the arena's); a new best score saves ckpt_best.pt. It stops after `--games` games,
@@ -45,6 +48,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 
 import numpy as np
@@ -163,6 +167,8 @@ def main(argv=None):
     ap.add_argument("--chunk", type=int, default=8,
                     help="games set up at a time per batch, in units of its share of --concurrent")
     ap.add_argument("--games-per-update", type=int, default=512)
+    ap.add_argument("--overlap", type=int, default=1,
+                    help="1: learn from each round in a thread while the next is played (one machine only); 0: in turn")
     ap.add_argument("--train-frac", type=float, default=0.25, help="share of the learner's positions trained on")
     ap.add_argument("--pool-frac", type=float, default=0.5, help="share of games against a frozen opponent")
     ap.add_argument("--snapshot-every", type=int, default=50, help="updates between snapshots added as opponents")
@@ -213,6 +219,14 @@ def main(argv=None):
         l.model.fast()
         if args.kl_coef:
             l.clone.fast()
+    together = bool(args.sync_dir)
+    overlap = bool(args.overlap) and not together
+    play_model = l.model  # the network playing: the learner itself, or with --overlap a copy one update behind
+    if overlap:
+        play_model, _ = load_model(args.init, device)
+        play_model.load_state_dict(l.model.state_dict())
+        if compiled:
+            play_model.fast()
     progress_path = os.path.join(args.out, "progress.json")
     progress = json.load(open(progress_path)) if os.path.exists(progress_path) else {}
     log = open(os.path.join(args.out, "metrics.jsonl"), "a")
@@ -226,7 +240,6 @@ def main(argv=None):
         return bench.vs_ai({"learner": Agent(None, device, model=l.model, name="learner")}, seeds=seeds,
                            seed_base=seed_base, workers=args.workers)["learner"]
 
-    together = bool(args.sync_dir)
     if together:
         os.makedirs(args.sync_dir, exist_ok=True)
         if args.machine != 0:
@@ -381,7 +394,7 @@ def main(argv=None):
             if net == 0:
                 game = gs.base + np.asarray(gs.pool.games_of(ids.tolist()), np.int64)
                 gs.pending.append((0, ids, game, views, offsets, rows,
-                                   policy_launch(l.model, views, offsets, rows, device, dtype)))
+                                   policy_launch(play_model, views, offsets, rows, device, dtype)))
                 secs["net"] += time.time() - tb
             else:  # sampled at temperature 1, as Agent(temperature=1.0) would
                 gs.pending.append((net, ids, None, None, None, None,
@@ -424,40 +437,23 @@ def main(argv=None):
     ended: dict[int, tuple] = {}  # global game -> (winner, how, turns, tag), not yet learnt from
     t_start, t_last, play_secs = time.time(), time.time(), 0.0
     batches = [Games() for _ in range(args.pools)]
-    stop = None
-    while stop is None:
-        t0 = time.time()
-        secs = {"net": 0.0, "opp": 0.0, "pool": 0.0}  # where play time goes: learner, opponents, Rust and copies
-        while len(ended) < args.games_per_update:
-            for gs in batches:
-                if gs.pending:
-                    finish(gs, secs)
-                for g in gs.pool.finished():
-                    ended[gs.base + g["game"]] = (g["winner"], g["how"], g["turns"], gs.tags[g["game"]])
-                if gs.pool.pending() == 0:
-                    gs.renew()
-                    continue
-                launch(gs, secs)
-        for gs in batches:  # every position played so far is stored before learning
-            if gs.pending:
-                finish(gs, secs)
-        play = time.time() - t0
-        play_secs += play
 
-        # learn from the games that ended
+    def learn(o: dict, adv, ret, out: dict):
+        """One update from a round's positions; the time and the statistics (or the error) go into `out`."""
         t1 = time.time()
-        done = np.array(sorted(ended), np.int64)
-        m, o = meta.take(done), obs.take(done)
-        result = {}
-        for gid, (winner, *_rest) in ended.items():
-            for s in (1, 2):
-                result[(gid, s)] = 0.5 if winner == 0 else float(winner == s)
-        adv_all, ret_all = gae({"pick": m["order"], "game": m["game"], "seat": m["seat"], "order": m["order"],
-                                "value": m["value"]}, result, args.lam)
-        at = np.searchsorted(m["order"], o["order"]) if o else np.zeros(0, np.int64)
-        stats = update(l, o, adv_all[at], ret_all[at], args) if len(at) >= args.minibatch // 4 else {}
-        learn = time.time() - t1
+        try:
+            out["stats"] = update(l, o, adv, ret, args) if len(adv) >= args.minibatch // 4 else {}
+        except BaseException as e:  # raised again in the main thread
+            out["error"] = e
+        out["secs"] = time.time() - t1
 
+    def updated(rnd: dict, out: dict):
+        """After the learning on round `rnd`: count it, benchmark, snapshot, save; returns why to stop, or None."""
+        nonlocal t_last
+        if "error" in out:
+            raise out["error"]
+        ended, m, at, ret_all, secs = rnd["ended"], rnd["m"], rnd["at"], rnd["ret_all"], rnd["secs"]
+        stop = None
         u = st["update"] = st["update"] + 1
         vs = [v for v in ended.values() if v[3][0] != 0]
         won = sum(1 for v in vs if v[0] == v[3][0])
@@ -468,14 +464,15 @@ def main(argv=None):
         now = time.time()
         st["secs"] += now - t_last
         rec = {"update": u, "games": st["games"], "positions": len(m["order"]), "trained": len(at),
-               "play_secs": round(play, 1), "learn_secs": round(learn, 1),
+               "play_secs": round(rnd["play"], 1), "learn_secs": round(out["secs"], 1),
                "net_secs": round(secs["net"], 1), "opp_secs": round(secs["opp"], 1), "pool_secs": round(secs["pool"], 1),
                "games_per_s": round(len(ended) / (now - t_last), 2), "in_flight": len(meta),
                "vs_pool_won": won, "vs_pool_lost": lost, "vs_pool_games": len(vs),
                "turn_limit": sum(v[1] == "turn limit" for v in ended.values()),
                "mean_turns": round(float(np.mean([v[2] for v in ended.values()])), 1),
-               "mean_return": round(float(np.mean(ret_all)), 3)} | stats
-        ended = {}
+               "mean_return": round(float(np.mean(ret_all)), 3)} | out["stats"]
+        if overlap:
+            rec["wait_secs"] = round(out.get("wait", 0.0), 1)  # play done, still waiting for the learning
         if together and u % args.sync_every == 0:
             rec["synced_with"] = sync(u)
             rec["total_games"] = total_games()
@@ -505,6 +502,57 @@ def main(argv=None):
         print(json.dumps(rec), flush=True)
         progress["latest"] = rec
         write_json(progress, progress_path)
+        return stop
+
+    job = None  # with --overlap: the learning still running (thread, its output, its round)
+    stop = None
+    while stop is None:
+        t0 = time.time()
+        secs = {"net": 0.0, "opp": 0.0, "pool": 0.0}  # where play time goes: learner, opponents, Rust and copies
+        while len(ended) < args.games_per_update:
+            for gs in batches:
+                if gs.pending:
+                    finish(gs, secs)
+                for g in gs.pool.finished():
+                    ended[gs.base + g["game"]] = (g["winner"], g["how"], g["turns"], gs.tags[g["game"]])
+                if gs.pool.pending() == 0:
+                    gs.renew()
+                    continue
+                launch(gs, secs)
+        for gs in batches:  # every position played so far is stored before learning
+            if gs.pending:
+                finish(gs, secs)
+        play = time.time() - t0
+        play_secs += play
+
+        # learn from the games that ended
+        done = np.array(sorted(ended), np.int64)
+        m, o = meta.take(done), obs.take(done)
+        result = {}
+        for gid, (winner, *_rest) in ended.items():
+            for s in (1, 2):
+                result[(gid, s)] = 0.5 if winner == 0 else float(winner == s)
+        adv_all, ret_all = gae({"pick": m["order"], "game": m["game"], "seat": m["seat"], "order": m["order"],
+                                "value": m["value"]}, result, args.lam)
+        at = np.searchsorted(m["order"], o["order"]) if o else np.zeros(0, np.int64)
+        rnd = {"ended": ended, "m": m, "at": at, "ret_all": ret_all, "play": play, "secs": secs}
+        ended = {}
+        if not overlap:
+            out: dict = {}
+            learn(o, adv_all[at], ret_all[at], out)
+            stop = updated(rnd, out)
+            continue
+        if job is not None:  # the previous round's learning: wait for it, count it, and play on with its weights
+            t2 = time.time()
+            job[0].join()
+            job[1]["wait"] = time.time() - t2
+            stop = updated(job[2], job[1])
+            play_model.load_state_dict(l.model.state_dict())
+            job = None
+        if stop is None:  # this round's games are dropped when stopping, as an interrupted run drops its games
+            out = {}
+            job = (threading.Thread(target=learn, args=(o, adv_all[at], ret_all[at], out), daemon=True), out, rnd)
+            job[0].start()
 
     if together and args.machine == 0:
         open(stop_file, "w").write(f"{stop}\n")
