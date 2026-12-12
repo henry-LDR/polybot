@@ -295,7 +295,14 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
 
 def update_steps(l: Learner, ro: dict, adv, ret, args):
     """`update` one minibatch at a time: yields after each optimiser step and returns the statistics at the end, so
-    the caller can run other work (play) between the steps."""
+    the caller can run other work (play) between the steps.
+
+    With `args.is_trunc` > 0 (polybot.selfplay, whose games span many updates), the PPO ratio is taken against each
+    position's log-prob when this update first reaches it, not against the policy that played it, and the loss is
+    weighted by min(is_trunc, that / the playing policy's): decoupled PPO with truncated importance weights. Plain
+    PPO against a policy many updates old lets a stale position's ratio grow without bound where its advantage is
+    negative, and the 1M-game run blew up that way (approx_kl from 0.01 to 17 in 15 updates). approx_kl stays the
+    gap between the playing and the current policy."""
     model, device = l.model, l.device
     model.eval()
     n = len(ro["pick"])
@@ -303,6 +310,10 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
     if "xg" in ro:
         views += (ro["xg"], ro["xp"])
     stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl_clone": 0.0, "clipfrac": 0.0, "approx_kl": 0.0, "n": 0}
+    trunc = float(getattr(args, "is_trunc", 0.0) or 0.0)
+    if trunc > 0:
+        stats["is_w"] = 0.0
+        prox_all = torch.full((n,), float("nan"), device=device)
     adv_t = (adv - adv.mean()) / (adv.std() + 1e-8)
     for _ in range(args.epochs):
         perm = np.random.permutation(n)
@@ -330,8 +341,17 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
             new = logp[to_device(flat_start + ro["pick"][idx], device)]
             old = to_device(ro["logp"][idx], device)
             a = to_device(adv_t[idx], device)
-            ratio = torch.exp(new - old)
-            pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
+            if trunc > 0:
+                at = to_device(idx, device)
+                seen = prox_all[at]
+                prox = torch.where(torch.isnan(seen), new.detach(), seen)
+                prox_all[at] = prox
+                w = torch.exp(prox - old).clamp(max=trunc)
+                ratio = torch.exp(new - prox)
+                pg = -(w * torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a)).mean()
+            else:
+                ratio = torch.exp(new - old)
+                pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
             prob = logp.exp()
             finite = torch.isfinite(logp)
             ent = -seg_sum(torch.where(finite, prob * logp, torch.zeros_like(logp)), move_pos, m).mean()
@@ -353,6 +373,8 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
                 stats["kl_clone"] += kl.detach()
                 stats["clipfrac"] += ((ratio - 1).abs() > args.clip).float().mean()
                 stats["approx_kl"] += (old - new).mean()
+                if trunc > 0:
+                    stats["is_w"] += w.mean()
                 stats["n"] += 1
             yield
     k = max(stats.pop("n"), 1)

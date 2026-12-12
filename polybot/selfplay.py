@@ -15,7 +15,8 @@ self-play with both seats as training data. A `--train-frac` share of the learne
 (every position still counts for the advantages), which saves memory and time per game. Reward: 1 for a win, 0 for a
 loss, `--draw-reward` for each side when the game reaches `--max-turns` or the action limit (0.5 by default; with 0,
 running out the clock is a loss for both, so a side that is behind gains nothing by stalling and the side ahead has
-to finish the game, as the benchmark against Crazy asks). Loss as in ppo_pool: clipped PPO, BCE of the value
+to finish the game, as the benchmark against Crazy asks). Loss as in ppo_pool: clipped PPO (decoupled, with
+`--is-trunc`: a game spans many updates, so its first moves were played by a policy many updates old), BCE of the value
 against the lambda-return, an entropy bonus, and KL(learner || starting network) over each position's legal moves (the
 starting network's log-probs are computed in the update).
 
@@ -179,6 +180,10 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--minibatch", type=int, default=1024)
     ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--is-trunc", type=float, default=1.0,
+                    help="decoupled PPO: the ratio against each position's log-prob when the update first reaches it, "
+                         "the loss weighted by min(this, that / the playing policy's); 0: plain PPO against the "
+                         "playing policy")
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--value-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.005)
