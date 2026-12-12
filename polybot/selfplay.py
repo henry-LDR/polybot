@@ -176,6 +176,7 @@ def main(argv=None):
     ap.add_argument("--final-bench-seeds", type=int, default=100, help="x2 games on the arena's seeds at the end")
     ap.add_argument("--patience", type=int, default=0,
                     help="stop after this many benchmarks in a row without a new best (0: never)")
+    ap.add_argument("--min-games", type=int, default=0, help="games played before --patience can stop the run")
     ap.add_argument("--workers", type=int, default=0, help="Rust threads (0: every core)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--seed-base", type=int, default=40_000_000, help="first game seed (apart from other stages')")
@@ -298,7 +299,7 @@ def main(argv=None):
             l.save("ckpt_best")
             return False
         st["since_best"] = st.get("since_best", 0) + 1
-        return bool(args.patience) and st["since_best"] >= args.patience
+        return bool(args.patience) and st["since_best"] >= args.patience and st["games"] >= args.min_games
 
     if st["update"] == 0 and args.bench_seeds and "start_bench" not in progress:
         progress["start_bench"] = benchmark(args.bench_seeds, args.bench_seed_base)
