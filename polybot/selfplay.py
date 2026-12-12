@@ -8,10 +8,11 @@ going at all times (a new game starts as soon as one ends), and each time `--gam
 learns from them while the other games carry on with the updated network: their earlier moves keep the
 log-probabilities they were played with, and PPO's clipped ratio accounts for the difference.
 
-Games: Might, 14 x 14, tribes and map drawn per game. A `--pool-frac` share is against a frozen opponent (the starting
-network, plus a snapshot every `--snapshot-every` updates, the latest `--max-opponents` of them; one of them per batch
-of games, so that it too plays in large batches), where only the learner's seat is training data; the rest is
-self-play with both seats as training data. A `--train-frac` share of the learner's positions is kept for training
+Games: Might, 14 x 14, tribes and map drawn per game. An `--ai-frac` share is against a built-in AI (one of
+`--ai-levels`, in a random seat; its moves are made in Rust). Of the rest, a `--pool-frac` share is against a frozen
+opponent (the starting network, plus a snapshot every `--snapshot-every` updates, the latest `--max-opponents` of them;
+one of them per batch of games, so that it too plays in large batches); in both, only the learner's seat is training
+data. The rest is self-play with both seats as training data. A `--train-frac` share of the learner's positions is kept for training
 (every position still counts for the advantages), which saves memory and time per game. Reward: 1 for a win, 0 for a
 loss, `--draw-reward` for each side when the game reaches `--max-turns` or the action limit (0.5 by default; with 0,
 running out the clock is a loss for both, so a side that is behind gains nothing by stalling and the side ahead has
@@ -177,7 +178,11 @@ def main(argv=None):
     ap.add_argument("--overlap", type=int, default=1,
                     help="1: learn from each round between the play steps of the next (one machine only); 0: in turn")
     ap.add_argument("--train-frac", type=float, default=0.25, help="share of the learner's positions trained on")
-    ap.add_argument("--pool-frac", type=float, default=0.5, help="share of games against a frozen opponent")
+    ap.add_argument("--ai-frac", type=float, default=0.0, help="share of games against a built-in AI")
+    ap.add_argument("--ai-levels", default="crazy",
+                    help="the built-in AIs for --ai-frac, comma-separated (easy, normal, hard, crazy), one per game")
+    ap.add_argument("--pool-frac", type=float, default=0.5,
+                    help="share of the games not against a built-in AI that are against a frozen opponent")
     ap.add_argument("--snapshot-every", type=int, default=50, help="updates between snapshots added as opponents")
     ap.add_argument("--max-opponents", type=int, default=4, help="latest snapshots kept as opponents, besides the start")
     ap.add_argument("--lr", type=float, default=5e-5)
@@ -358,6 +363,7 @@ def main(argv=None):
         return [cache[n] for n in want]
 
     per_pool = max(1, args.concurrent // args.pools)
+    ai_levels = [s.strip() for s in args.ai_levels.split(",") if s.strip()]
 
     class Games:
         """One of --pools batches of games, played in turn so that the CPU steps one while the GPU works on another.
@@ -384,7 +390,12 @@ def main(argv=None):
             for i in range(per_pool):
                 r = random.Random(f"selfplay-{args.seed}-{args.machine}-{base + i}")
                 tribes, mp = r.sample(TRIBES, 2), r.choice(MAPS)
-                if self.opps and r.random() < args.pool_frac:
+                if args.ai_frac > 0 and r.random() < args.ai_frac:
+                    ai, me = f"ai:{r.choice(ai_levels)}", r.choice((1, 2))
+                    seats = ["net:0", ai] if me == 1 else [ai, "net:0"]
+                    self.tags.append((me, ai))
+                    self.opp_of.append(-1)
+                elif self.opps and r.random() < args.pool_frac:
                     me = r.choice((1, 2))
                     seats = ["net:0", f"net:{j + 1}"] if me == 1 else [f"net:{j + 1}", "net:0"]
                     self.tags.append((me, self.opps[j].name))
@@ -510,9 +521,10 @@ def main(argv=None):
         ended, m, at, ret_all, secs = rnd["ended"], rnd["m"], rnd["at"], rnd["ret_all"], rnd["secs"]
         stop = None
         u = st["update"] = st["update"] + 1
-        vs = [v for v in ended.values() if v[3][0] != 0]
+        vs = [v for v in ended.values() if v[3][0] != 0 and not v[3][1].startswith("ai:")]
         won = sum(1 for v in vs if v[0] == v[3][0])
         lost = sum(1 for v in vs if v[0] not in (0, v[3][0]))
+        vs_ai = [v for v in ended.values() if v[3][1].startswith("ai:")]
         st["games"] += len(ended)
         st["positions"] += len(m["order"])
         st["trained"] += len(at)
@@ -523,6 +535,8 @@ def main(argv=None):
                "net_secs": round(secs["net"], 1), "opp_secs": round(secs["opp"], 1), "pool_secs": round(secs["pool"], 1),
                "games_per_s": round(len(ended) / (now - t_last), 2), "in_flight": len(meta),
                "vs_pool_won": won, "vs_pool_lost": lost, "vs_pool_games": len(vs),
+               "vs_ai_won": sum(1 for v in vs_ai if v[0] == v[3][0]),
+               "vs_ai_lost": sum(1 for v in vs_ai if v[0] not in (0, v[3][0])), "vs_ai_games": len(vs_ai),
                "turn_limit": sum(v[1] == "turn limit" for v in ended.values()),
                "mean_turns": round(float(np.mean([v[2] for v in ended.values()])), 1),
                "mean_return": round(float(np.mean(ret_all)), 3)} | out["stats"]
