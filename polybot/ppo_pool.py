@@ -297,12 +297,15 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
     """`update` one minibatch at a time: yields after each optimiser step and returns the statistics at the end, so
     the caller can run other work (play) between the steps.
 
-    With `args.is_trunc` > 0 (polybot.selfplay, whose games span many updates), the PPO ratio is taken against each
-    position's log-prob when this update first reaches it, not against the policy that played it, and the loss is
-    weighted by min(is_trunc, that / the playing policy's): decoupled PPO with truncated importance weights. Plain
-    PPO against a policy many updates old lets a stale position's ratio grow without bound where its advantage is
-    negative, and the 1M-game run blew up that way (approx_kl from 0.01 to 17 in 15 updates). approx_kl stays the
-    gap between the playing and the current policy."""
+    With `args.is_trunc` > 0 (polybot.selfplay, whose games span many updates), the PPO ratio is taken against the
+    policy as it was when this update started, not against the policy that played the move, and the loss is weighted
+    by min(is_trunc, that policy's probability / the playing policy's): decoupled PPO with truncated importance
+    weights. The update-start policy is `l.prox`, a copy of the network made here (one more forward pass, without
+    gradients, per minibatch); without one, each position's log-prob when the update first reaches it stands in, which
+    with one epoch leaves the clip nothing to hold. Plain PPO against a policy many updates old lets a stale position's
+    ratio grow without bound where its advantage is negative, and the 1M-game run blew up that way (approx_kl from
+    0.01 to 17 in 15 updates). With `args.dual_clip` > 1, a negative advantage's objective is also held at
+    dual_clip x the advantage (dual-clip PPO). approx_kl stays the gap between the playing and the current policy."""
     model, device = l.model, l.device
     model.eval()
     n = len(ro["pick"])
@@ -311,9 +314,15 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
         views += (ro["xg"], ro["xp"])
     stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl_clone": 0.0, "clipfrac": 0.0, "approx_kl": 0.0, "n": 0}
     trunc = float(getattr(args, "is_trunc", 0.0) or 0.0)
+    dual = float(getattr(args, "dual_clip", 0.0) or 0.0)
+    prox_net = getattr(l, "prox", None) if trunc > 0 else None
     if trunc > 0:
         stats["is_w"] = 0.0
-        prox_all = torch.full((n,), float("nan"), device=device)
+        if prox_net is not None:
+            prox_net.load_state_dict(model.state_dict())  # the policy as this update starts
+            prox_net.eval()
+        else:
+            prox_all = torch.full((n,), float("nan"), device=device)
     adv_t = (adv - adv.mean()) / (adv.std() + 1e-8)
     for _ in range(args.epochs):
         perm = np.random.permutation(n)
@@ -333,22 +342,33 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
                 if "clone" not in ro and args.kl_coef:  # else computed here, on the same batch (polybot.selfplay)
                     with torch.no_grad():
                         clone_logits, _ = l.clone.raw_forward(raw, moves, move_pos)
+                if prox_net is not None:
+                    with torch.no_grad():
+                        prox_logits, _ = prox_net.raw_forward(raw, moves, move_pos)
             if "clone" not in ro and args.kl_coef:
                 clone_lp = segment_log_softmax(clone_logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4),
                                                move_pos, m).clamp(min=-1e4)
             logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
             logp = segment_log_softmax(logits, move_pos, m)
-            new = logp[to_device(flat_start + ro["pick"][idx], device)]
+            picked = to_device(flat_start + ro["pick"][idx], device)
+            new = logp[picked]
             old = to_device(ro["logp"][idx], device)
             a = to_device(adv_t[idx], device)
             if trunc > 0:
-                at = to_device(idx, device)
-                seen = prox_all[at]
-                prox = torch.where(torch.isnan(seen), new.detach(), seen)
-                prox_all[at] = prox
+                if prox_net is not None:
+                    prox = segment_log_softmax(prox_logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4),
+                                               move_pos, m)[picked]
+                else:
+                    at = to_device(idx, device)
+                    seen = prox_all[at]
+                    prox = torch.where(torch.isnan(seen), new.detach(), seen)
+                    prox_all[at] = prox
                 w = torch.exp(prox - old).clamp(max=trunc)
                 ratio = torch.exp(new - prox)
-                pg = -(w * torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a)).mean()
+                surr = torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a)
+                if dual > 1:
+                    surr = torch.where(a < 0, torch.maximum(surr, dual * a), surr)
+                pg = -(w * surr).mean()
             else:
                 ratio = torch.exp(new - old)
                 pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
