@@ -8,6 +8,10 @@ network in one pool, so Rust plays the games and Python only runs the networks. 
 - half self-play (both seats are training data);
 - half against a frozen opponent from its own pool (its clone at the start, then a snapshot every
   `--snapshot-every` updates); only its own seat is training data.
+With `--patience`, self-play is cut short per network: every benchmark against Crazy (on seeds from
+`--bench-seed-base`, apart from the arena's) that beats the network's best score so far saves those weights as
+ckpt_best.pt; after `--patience` benchmarks in a row without a new best (and not before `--min-updates`), that network
+stops playing and updating while the others go on, and every network finishes with its best weights as ckpt_final.pt.
 Learners sample their moves (temperature 1). Reward: 1 for a win, 0 for a loss, 0.5 when the game reaches
 `--max-turns` or the action limit; gamma 1, GAE lambda per seat, the value head as P(win). Loss: clipped PPO, BCE of
 the value against the lambda-return, an entropy bonus, and KL(learner || clone) over each position's legal moves.
@@ -239,6 +243,21 @@ def gae(ro: dict, result: dict, lam: float, score_coef: float = 0.0):
     return adv, np.clip(ret, 0.0, 1.0)
 
 
+def track_best(l: Learner, after: int, score: float, args) -> None:
+    """With --patience: `score` is the benchmark of the weights after `after` updates (benchmarks run before the
+    round's update). Keep the best of them as ckpt_best.pt, and mark the network stopped after `args.patience`
+    benchmarks in a row without a new best, once it has had `args.min_updates` updates."""
+    best = l.state.get("best")
+    if best is None or score > best["score"]:
+        l.state["best"] = {"update": after, "score": score}
+        l.state["since_best"] = 0
+        l.save("ckpt_best")
+        return
+    l.state["since_best"] = l.state.get("since_best", 0) + 1
+    if l.state["since_best"] >= args.patience and after >= args.min_updates:
+        l.state["stopped"] = after
+
+
 def update(l: Learner, ro: dict, adv, ret, args) -> dict:
     model, device = l.model, l.device
     model.eval()
@@ -314,6 +333,12 @@ def main(argv=None):
     ap.add_argument("--bench-every", type=int, default=5, help="updates between benchmarks against Crazy")
     ap.add_argument("--bench-seeds", type=int, default=24)
     ap.add_argument("--final-bench-seeds", type=int, default=100)
+    ap.add_argument("--bench-seed-base", type=int, default=bench.SEED_BASE,
+                    help="first seed of the benchmarks during training (the final benchmark uses the arena's seeds)")
+    ap.add_argument("--patience", type=int, default=0,
+                    help="stop a network after this many benchmarks in a row without a new best score against Crazy, "
+                         "and finish with its best weights (0: always play --updates and finish with the last)")
+    ap.add_argument("--min-updates", type=int, default=0, help="with --patience: no network stops before this update")
     ap.add_argument("--workers", type=int, default=0, help="Rust threads (0: every core)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--score-coef", type=float, default=0.0,
@@ -328,31 +353,49 @@ def main(argv=None):
     learners = [Learner(name, args, device, dtype) for name in args.nets.split(",")]
     progress_path = os.path.join(args.out, "progress.json")
     progress = json.load(open(progress_path)) if os.path.exists(progress_path) else {}
-    start = min(l.state["update"] for l in learners)
-    if any(l.state["update"] != start for l in learners):
+    running = [l for l in learners if not l.state.get("stopped")]
+    start = min((l.state["update"] for l in running), default=args.updates)
+    if any(l.state["update"] != start for l in running):
         raise RuntimeError("networks are at different updates; resume each from its own last checkpoint")
     print(json.dumps({"device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
                       "precision": str(dtype or "fp32"), "cpus": os.cpu_count(), "resume_from_update": start}),
           flush=True)
 
-    def benchmark(seeds: int) -> dict:
-        agents = {l.name: Agent(None, device, model=l.model, name=l.name) for l in learners}
-        return bench.vs_ai(agents, seeds=seeds, workers=args.workers)
+    def benchmark(ls, seeds: int, seed_base: int = args.bench_seed_base) -> dict:
+        agents = {l.name: Agent(None, device, model=l.model, name=l.name) for l in ls}
+        return bench.vs_ai(agents, seeds=seeds, seed_base=seed_base, workers=args.workers)
 
     if start == 0 and args.bench_seeds > 0 and "start_bench" not in progress:
-        progress["start_bench"] = benchmark(args.bench_seeds)
+        progress["start_bench"] = benchmark(learners, args.bench_seeds)
         print(json.dumps({"update": 0, "vs_crazy": progress["start_bench"]}), flush=True)
         write_json(progress, progress_path)
+    if args.patience:  # the imitation clone is the first best
+        for l in learners:
+            if l.state["update"] == 0 and "best" not in l.state and l.name in progress.get("start_bench", {}):
+                track_best(l, 0, progress["start_bench"][l.name]["score"], args)
     for u in range(start + 1, args.updates + 1):
+        active = [l for l in learners if not l.state.get("stopped")]
+        if not active:
+            break
         rng = random.Random(f"ppo-{args.seed}-{u}")
         np.random.seed(args.seed * 100_000 + u)
         torch.manual_seed(args.seed * 100_000 + u)
         t1 = time.time()
-        rounds = play_round(learners, args, device, rng, seed_base=20_000_000 + 10_000 * u + 1_000_000 * args.seed)
+        rounds = play_round(active, args, device, rng, seed_base=20_000_000 + 10_000 * u + 1_000_000 * args.seed)
         t2 = time.time()
-        bm = benchmark(args.bench_seeds) if args.bench_every and u % args.bench_every == 0 else {}
+        bm = benchmark(active, args.bench_seeds) if args.bench_every and u % args.bench_every == 0 else {}
         t3 = time.time()
-        for l, (ro, result, summary) in zip(learners, rounds):
+        for l, (ro, result, summary) in zip(active, rounds):
+            if args.patience and l.name in bm:
+                track_best(l, u - 1, bm[l.name]["score"], args)
+                if l.state.get("stopped"):
+                    rec = {"update": u - 1, "vs_crazy": bm[l.name], "stopped": True,
+                           "best_update": l.state["best"]["update"], "best_score": l.state["best"]["score"]}
+                    l.save("ckpt_last")
+                    print(json.dumps(rec), file=l.log, flush=True)
+                    print(json.dumps({"net": l.name} | rec), flush=True)
+                    progress.setdefault("latest", {})[l.name] = rec
+                    continue
             t_u = time.time()
             coef = args.score_coef * max(0.0, 1.0 - l.state["update"] / max(args.score_fade, 1))
             adv, ret = gae(ro, result, args.lam, coef)
@@ -372,6 +415,9 @@ def main(argv=None):
             if l.name in bm:
                 rec["vs_crazy"] = bm[l.name]
                 rec["bench_secs"] = round(t3 - t2, 1)
+            if args.patience and "best" in l.state:
+                rec["best_update"] = l.state["best"]["update"]
+                rec["best_score"] = l.state["best"]["score"]
             if u % args.snapshot_every == 0 and u < args.updates:
                 path = f"snap_{u:03d}"
                 l.save(path)
@@ -385,9 +431,13 @@ def main(argv=None):
         progress["update"] = u
         write_json(progress, progress_path)
     for l in learners:
+        best = os.path.join(l.dir, "ckpt_best.pt")
+        if args.patience and args.bench_every and os.path.exists(best):  # finish with the best weights, not the last
+            l.model.load_state_dict(torch.load(best, map_location=device, weights_only=False)["model"])
+            l.state["final"] = f"best, after update {l.state['best']['update']}"
         l.save("ckpt_final")
     if args.final_bench_seeds > 0 and "final_bench" not in progress:
-        progress["final_bench"] = benchmark(args.final_bench_seeds)
+        progress["final_bench"] = benchmark(learners, args.final_bench_seeds, seed_base=bench.SEED_BASE)
         print(json.dumps({"final": True, "vs_crazy": progress["final_bench"]}), flush=True)
     write_json(progress, progress_path)
     open(os.path.join(args.out, "DONE"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))

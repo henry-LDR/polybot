@@ -46,8 +46,9 @@ def stage_cmds(a) -> list[tuple[str, list[str]]]:
                         "--val-games", str(a.val_games)] + common),
         ("ppo", py + ["polybot.ppo_pool", "--nets", ",".join(n.split(":")[0] for n in a.nets.split(",")),
                       "--init", f"{o}/human", "--out", f"{o}/ppo", "--updates", str(a.ppo_updates),
-                      "--games", str(a.ppo_games), "--workers", str(a.workers), "--bench-seeds", str(a.bench_seeds),
-                      "--final-bench-seeds", str(a.final_bench_seeds)]
+                      "--games", str(a.ppo_games), "--workers", str(a.workers), "--bench-seeds", str(a.ppo_bench_seeds),
+                      "--final-bench-seeds", str(a.final_bench_seeds), "--patience", str(a.ppo_patience),
+                      "--min-updates", str(a.ppo_min_updates), "--bench-seed-base", "950000"]
                 + (["--score-coef", "0.1"] if step else [])),
         ("arena", py + ["polybot.pipeline", "--arena-only", "--nets", a.nets, "--out", o, "--workers",
                         str(a.workers), "--arena-seeds", str(a.arena_seeds)]),
@@ -103,7 +104,7 @@ def status(a) -> None:
             for net, rec in pr.get("latest", {}).items():
                 vc = rec.get("vs_crazy", {})
                 keys = ("step", "update", "epoch", "positions", "val_acc", "val_policy_nll", "val_value_bce",
-                        "vs_pool_won", "vs_pool_lost", "kl_clone")
+                        "vs_pool_won", "vs_pool_lost", "kl_clone", "best_update", "best_score", "stopped")
                 line = ", ".join(f"{k} {rec[k]}" for k in keys if k in rec)
                 crazy = f" | vs Crazy {vc['score']} ({vc['won']}-{vc['lost']}-{vc['drawn']})" if vc else ""
                 print(f"  {net}: {line}{crazy}")
@@ -120,7 +121,15 @@ def main(argv=None):
     ap.add_argument("--nets", default=NETS)
     ap.add_argument("--ai-games", type=int, default=4500, help="about 660 positions each")
     ap.add_argument("--human-epochs", type=int, default=6)
-    ap.add_argument("--ppo-updates", type=int, default=30)
+    ap.add_argument("--ppo-updates", type=int, default=120,
+                    help="self-play updates at most; with --ppo-patience a network stops sooner once it stops "
+                         "improving")
+    ap.add_argument("--ppo-patience", type=int, default=4,
+                    help="benchmarks against Crazy (5 updates apart) without a new best before a network's self-play "
+                         "stops; it then keeps its best version (0: play every update and keep the last)")
+    ap.add_argument("--ppo-min-updates", type=int, default=30, help="no network's self-play stops before this update")
+    ap.add_argument("--ppo-bench-seeds", type=int, default=50,
+                    help="x2 seats against Crazy at each self-play benchmark, on seeds apart from the arena's")
     ap.add_argument("--ppo-games", type=int, default=64)
     ap.add_argument("--eval-every", type=int, default=3000)
     ap.add_argument("--bench-seeds", type=int, default=24, help="x2 seats against Crazy at each evaluation")
