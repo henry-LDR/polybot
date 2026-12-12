@@ -238,3 +238,17 @@ def test_score_bonus_cannot_change_the_best_strategy():
     lead0 = (players[0, 0, 3] - players[0, 1, 3]) / 1000.0
     assert np.isclose(adv[0] - plain_adv[0], -0.1 * lead0, atol=1e-5)  # the bonuses telescope
     assert np.array_equal(ret, plain_ret)  # the value's targets are unchanged
+
+
+def test_raw_forward_equals_forward_on_the_encoded_inputs():
+    net = PolicyValueNet(ModelConfig(*dims(extras=2), blocks=2, attention=1, extras=2)).eval()
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for p in net.parameters():
+            p.add_(torch.randn_like(p) * 0.05)  # the zero-initialised layers too
+    b = next(data.iterate(ai=data.ai_games(1, seed=6), batch_size=16, shuffle=False, extras=True))
+    xg, xp = b.extra["globals"], b.extra["planes"]
+    with torch.no_grad():
+        l1, v1 = net(*features(b.tiles, b.scalars, b.players, b.tech, None, xg, xp, version=2), b.moves, b.move_pos)
+        l2, v2 = net.raw_forward((b.tiles, b.scalars, b.players, b.tech, None, xg, xp), b.moves, b.move_pos)
+    assert torch.equal(l1, l2) and torch.equal(v1, v2)

@@ -35,7 +35,6 @@ import torch.nn.functional as F
 
 from polybot import bench
 from polybot.agent import RESIGN, Agent, amp_dtype, load_model, raw_batch, raw_extras
-from polybot.encoding import features
 from polybot.imitate import atomic_save, write_json
 from polybot.model import segment_log_softmax
 
@@ -83,8 +82,7 @@ def _logp(model, views, offsets, rows, device, dtype):
     tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(views, offsets, rows, idx, device)
     xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
     with torch.autocast(device.type, enabled=dtype is not None, dtype=dtype or torch.float32):
-        x, g = features(tiles, scalars, players, tech, None, xg, xp, version=model.cfg.extras)
-        logits, value = model(x, g, moves, move_pos)
+        logits, value = model.raw_forward((tiles, scalars, players, tech, None, xg, xp), moves, move_pos)
     logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
     return segment_log_softmax(logits, move_pos, n), value, move_pos, flat_start, n
 
@@ -296,11 +294,11 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
                 clone_lp = torch.from_numpy(ro["clone"][move_rows]).to(device).clamp(min=-1e4)
             xg, xp = raw_extras(views, idx, device) if model.cfg.extras else (None, None)
             with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
-                x, g = features(t, s, p, te, None, xg, xp, version=model.cfg.extras)
-                logits, value = model(x, g, moves, move_pos)
+                raw = (t, s, p, te, None, xg, xp)
+                logits, value = model.raw_forward(raw, moves, move_pos)
                 if "clone" not in ro and args.kl_coef:  # else computed here, on the same batch (polybot.selfplay)
                     with torch.no_grad():
-                        clone_logits, _ = l.clone(x, g, moves, move_pos)
+                        clone_logits, _ = l.clone.raw_forward(raw, moves, move_pos)
             if "clone" not in ro and args.kl_coef:
                 clone_lp = segment_log_softmax(clone_logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4),
                                                move_pos, m).clamp(min=-1e4)

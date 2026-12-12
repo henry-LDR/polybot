@@ -198,7 +198,8 @@ def main(argv=None):
     os.makedirs(args.out, exist_ok=True)
     l = Learner(args, device, dtype)
     st = l.state
-    if args.compile == 1 or (args.compile == -1 and device.type == "cuda" and os.name == "posix"):
+    compiled = args.compile == 1 or (args.compile == -1 and device.type == "cuda" and os.name == "posix")
+    if compiled:
         l.model.fast()
         if args.kl_coef:
             l.clone.fast()
@@ -318,6 +319,8 @@ def main(argv=None):
         for name, path in want.items():
             if name not in cache:
                 cache[name] = Agent(path, device, temperature=1.0, name=name)
+                if compiled:  # the same compiled code as the learner's (only the weights differ)
+                    cache[name].model.fast()
         return [cache[n] for n in want]
 
     per_pool = max(1, args.concurrent // args.pools)

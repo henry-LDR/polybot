@@ -127,6 +127,7 @@ def bucket(b: int) -> int:
 
 class PolicyValueNet(nn.Module):
     _fast = None  # the compiled trunk, after fast()
+    _fast_raw = None  # the compiled input encoding and trunk, after fast()
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -164,14 +165,39 @@ class PolicyValueNet(nn.Module):
     def fast(self) -> "PolicyValueNet":
         """Run the trunk compiled (torch.compile; needs a GPU with Triton, as on Linux) on channels-last weights, with
         each batch padded to a size from `bucket`, so that only a few shapes are ever compiled. The weights and the
-        outputs are unchanged (batch norm is in eval mode wherever this is used, so padding cannot affect the rest)."""
+        outputs are unchanged (batch norm is in eval mode wherever this is used, so padding cannot affect the rest).
+        `raw_forward` also compiles the input encoding with the trunk, so it runs as a few fused kernels rather than
+        dozens of small ones, and the full-size float input planes are never written out."""
         import torch._dynamo.config as dynamo
-        for limit in ("recompile_limit", "cache_size_limit"):  # one compiled trunk per bucket, with and without grad
+        for limit in ("recompile_limit", "cache_size_limit"):  # one per bucket, with and without grad, per network
             if hasattr(dynamo, limit):
-                setattr(dynamo, limit, max(64, getattr(dynamo, limit)))
+                setattr(dynamo, limit, max(256, getattr(dynamo, limit)))
         self.to(memory_format=torch.channels_last)
         self._fast = torch.compile(self._trunk, dynamic=False)
+        self._fast_raw = torch.compile(self._raw_trunk, dynamic=False)
         return self
+
+    def _raw_trunk(self, tiles, scalars, players, tech, rating, xg, xp) -> torch.Tensor:
+        from polybot.encoding import features
+
+        x, g = features(tiles, scalars, players, tech, rating, xg, xp, version=self.cfg.extras)
+        return self._trunk(x.contiguous(memory_format=torch.channels_last) if self._fast_raw is not None else x, g)
+
+    def raw_trunk(self, raw: tuple) -> torch.Tensor:
+        """The trunk's output from the raw views (tiles, scalars, players, tech, rating, xg, xp), as
+        `trunk(*features(...))` gives it; compiled after `fast`, at the batch sizes of `bucket`."""
+        if self._fast_raw is None:
+            return self._raw_trunk(*raw)
+        b = raw[0].shape[0]
+        size = bucket(b)
+        if size != b:
+            raw = tuple(None if a is None else torch.cat([a, a.new_zeros((size - b,) + tuple(a.shape[1:]))])
+                        for a in raw)
+        return self._fast_raw(*raw)[:b]
+
+    def raw_forward(self, raw: tuple, moves, move_pos, aux: bool = False):
+        """`forward` from the raw views (see `raw_trunk`) rather than from the encoded inputs."""
+        return self.heads(self.raw_trunk(raw), moves, move_pos, aux)
 
     def trunk(self, tiles: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
         if self._fast is None:
@@ -203,7 +229,10 @@ class PolicyValueNet(nn.Module):
 
     def forward(self, tiles, globals_, moves, move_pos, aux: bool = False):
         """Returns (move_logits [M], value_logit [B]), and with `aux` also the guessing outputs as a dict."""
-        x = self.trunk(tiles, globals_)
+        return self.heads(self.trunk(tiles, globals_), moves, move_pos, aux)
+
+    def heads(self, x, moves, move_pos, aux: bool = False):
+        """The policy and value outputs (and with `aux` the guessing outputs) from the trunk's output `x`."""
         b, c, h, w = x.shape
         flat = x.flatten(2).transpose(1, 2)  # [B, H*W, C]
         pooled = torch.cat([x.mean(dim=(2, 3)), x.amax(dim=(2, 3))], dim=1)

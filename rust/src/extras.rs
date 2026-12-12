@@ -655,6 +655,32 @@ mod timing {
             let _ = e.clone();
         }
         let clone = t.elapsed() / n;
+        // applying one move (with the legal moves it was picked from), a new game, and the history update
+        let mut rng = Rng(12345);
+        let t = Instant::now();
+        let mut applied = 0u32;
+        for (e, _) in &pos {
+            let moves = e.legal_commands();
+            if moves.is_empty() {
+                continue;
+            }
+            let mut e2 = e.clone();
+            e2.apply_unchecked(moves[(rng.next() % moves.len() as u64) as usize]);
+            applied += 1;
+        }
+        let apply = t.elapsed() / applied.max(1);
+        let t = Instant::now();
+        for g in 0..50 {
+            let _ = view::new_game(88_000_000 + g, 14, &[2 + (g % 16), 2 + ((g + 5) % 16)], 1 + (g % 6), 4);
+        }
+        let new_game = t.elapsed() / 50;
+        let t = Instant::now();
+        let mut hist = History::default();
+        for (e, _) in &pos {
+            hist.update(e);
+        }
+        let hist_update = t.elapsed() / n;
+        println!("clone + legal moves + apply one {apply:?} | new game {new_game:?} | history update {hist_update:?}");
         println!("board view {write_view:?} | offered moves {offered:?} (engine's legal_commands {legal:?}) | engine clone {clone:?} | {rows} rows");
         println!("{n} positions; per position: all {all:?} | globals {globals2:?} | step-1 planes {step1:?} | step-2 planes {step2:?} \
                   (travel cost {travel:?}) | resource checks {resources:?} | capital guesses {capital:?} | unit lookups {units:?}");
