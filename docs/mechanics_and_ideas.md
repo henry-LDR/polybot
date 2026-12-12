@@ -987,3 +987,74 @@ fading score bonus in PPO. The comparison run's numbers are in brackets; standar
 **Colab, as run:** only a T4 was available (2 CPU cores, 12.7 GB of RAM, 15 GB of GPU memory, about 1.2 compute
 units an hour, so 250 units buy about 200 hours). The code adapts: fp16 with loss scaling on a T4 (bf16 on newer
 GPUs), Rust threads on every core, and checkpoints, logs and the built Rust module on Google Drive.
+
+### 7.6 Self-play at scale (12 December)
+
+**What ran:** `polybot.selfplay` on one Colab L4 (12 CPU cores), from step 2's best attention network after PPO.
+- 2,048 games at a time, in 2 batches played in turn (the CPU steps one while the GPU works on the other).
+- It learns after every 512 finished games. Half the games are against frozen networks: the starting network and a
+  snapshot every 50 updates.
+- Every 20 updates it plays 200 games against Crazy on seeds of its own (from 960000). It stops once 8 of those in a
+  row bring no new best, but not before 100k games.
+
+**Result:** it stopped at update 360, after 184,640 games and about 10 hours (08:45 to 18:50 UTC).
+
+| Update | Games | vs Crazy | Note |
+|---|---|---|---|
+| 0 | 0 | 0.8575 | start |
+| 20 / 40 / 60 / 80 | 10k–41k | 0.835 / 0.8575 / 0.8625 / 0.8575 | |
+| 100 | 51,309 | 0.8775 | |
+| 120 | 61,562 | 0.89 | |
+| 140 | 71,818 | 0.6975 | PPO blew up (below) |
+| 160 | 82,072 | 0.8875 | after going back to update 120's weights |
+| 180 | 92,332 | 0.845 | |
+| 200 | 102,588 | **0.895** | best; the final weights |
+| 220–360 | 113k–185k | 0.86, 0.8525, 0.8475, 0.8625, 0.8325, 0.8425, 0.8925, 0.8775 | 8 without a new best |
+
+- On the arena's seeds (200 games against Crazy, both networks in one session), the starting network scored 0.855
+  and the final weights 0.89. The gain is about one standard error (0.033), so it is small at most.
+- The run's own final benchmark of the same weights on the same seeds scored 0.8675: the GPU's batching changes
+  some greedy moves, so the same weights score about ±0.02 from one session to the next.
+- The best checkpoint was picked as the top of 18 noisy benchmarks, so its 0.895 flatters it.
+- Against its frozen past selves the learner kept improving, to about 150–70 late in the run. Self-play taught it
+  to beat itself more than to beat Crazy.
+
+**Speed work during the run:**
+- The extra inputs in Rust became 4 times faster with identical outputs: 126 to 31 µs per position (aef6a1e).
+- The encoding and the opponents run as compiled code (907716d).
+- The learning step no longer waits on the GPU, and stored positions are no longer copied at every update
+  (d41793a).
+- Learning is interleaved with play on one thread (ec1e18e). A second Python thread running compiled code hung on
+  Colab.
+- Each batch is kept topped up with new games (`Pool.add`, f92e15a).
+- Together: positions per second rose from about 4,700 to 5,200–7,000. Pool time per update fell from about 40 s
+  to about 26 s. Games per second stayed near 5–6 because games grew from 17 to about 29 turns.
+- The GPU is now the limit: it is busy all the time, about 40 s of each 88 s update on the learner's moves and
+  10 s on the opponents'.
+
+**Two lessons:**
+
+*Turn-limit games.* Up to 46% of an update's games ran to the 50-turn limit. Most of that came from fixed batches:
+the long games finish last, so every 16 updates the finished games were mostly turn-limit games. Keeping batches
+topped up fixed it. From update 92 a game stopped at the limit also counts as a loss for both sides
+(`--draw-reward 0`), so stalling pays nothing.
+
+*PPO on stale moves.* With topped-up batches a game spans about 8 updates, so its first moves were played by a
+policy many updates old.
+- Plain PPO takes its ratio against the policy that played. Where the advantage is negative, that ratio can grow
+  without bound. approx_kl went from 0.01 to 17 within 15 updates, and the benchmark fell to 0.6975.
+- Anchoring the ratio at each position's first visit was not enough: with one epoch that ratio is always 1, so the
+  clip holds nothing, and the policy ran off again.
+- What works is decoupled PPO (`--is-trunc 1 --dual-clip 3`, now the defaults). The ratio is taken against a copy
+  of the network made as each update starts, and the loss is weighted by min(1, that copy's probability / the
+  playing policy's). A negative advantage's objective is held at 3 times the advantage.
+- Afterwards approx_kl settled at 0.05–0.3, and the importance weights averaged about 0.9.
+- The run went back to update 120's weights twice, at updates 145 and 159. The blown-up checkpoints are kept on
+  Drive as `ckpt_blownup_u145.pt` and `ckpt_blownup_u159.pt`.
+
+**Files:** `MyDrive/polybot/runs/selfplay/` on Drive: `ckpt_final.pt` (update 200's weights, the same as
+`ckpt_best.pt`), `metrics.jsonl` (one line per update) and `snap_0050.pt` to `snap_0350.pt`.
+
+**Next:** against Crazy, self-play against itself has levelled off at about 0.87–0.89. More of the same is unlikely
+to pay. Better bets are mixing in games against the built-in AIs and more varied opponents, or a stronger value head
+so that search inside the turn (item 28) helps instead of hurting.
