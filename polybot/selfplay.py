@@ -21,6 +21,13 @@ Every `--bench-every` updates the network plays `--bench-seeds` x 2 games agains
 `--hours` hours, or (with --patience) that many benchmarks in a row without a new best, and finishes with the best
 weights as ckpt_final.pt and a benchmark on the arena's seeds.
 
+Several machines (Colab runtimes, say) can run the same command on one network: give each its own --out, the same
+--sync-dir (a shared Drive folder), --machines N and its own --machine k. Each plays its own games and learns from
+them; every --sync-every updates it writes its weights to --sync-dir and replaces them with the average of its own and
+the newest weights of every other machine there (without waiting: a machine that is slow or gone is simply left
+out). Machine 0 runs the benchmarks, keeps the best, and when it stops it writes STOP to --sync-dir, which stops the
+others. --games then counts each machine's own games.
+
 Writes to --out: metrics.jsonl (one line per update), ckpt_last.pt (every update: model, optimiser, progress),
 snap_NNNN.pt, ckpt_best.pt, ckpt_final.pt, progress.json, DONE. Run the same command again after an interruption and
 it resumes after the last update (games that were still being played are dropped).
@@ -136,7 +143,7 @@ def main(argv=None):
     ap.add_argument("--concurrent", type=int, default=2048, help="games played at once")
     ap.add_argument("--chunk", type=int, default=8, help="games set up per batch of games, in units of --concurrent")
     ap.add_argument("--games-per-update", type=int, default=512)
-    ap.add_argument("--train-frac", type=float, default=0.5, help="share of the learner's positions trained on")
+    ap.add_argument("--train-frac", type=float, default=0.25, help="share of the learner's positions trained on")
     ap.add_argument("--pool-frac", type=float, default=0.5, help="share of games against a frozen opponent")
     ap.add_argument("--snapshot-every", type=int, default=50, help="updates between snapshots added as opponents")
     ap.add_argument("--max-opponents", type=int, default=4, help="latest snapshots kept as opponents, besides the start")
@@ -147,7 +154,10 @@ def main(argv=None):
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--value-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.005)
-    ap.add_argument("--kl-coef", type=float, default=0.02)
+    ap.add_argument("--kl-coef", type=float, default=0.02,
+                    help="weight of KL(learner || starting network); 0 also skips running the starting network")
+    ap.add_argument("--compile", type=int, default=-1,
+                    help="compile the learner's trunk (polybot.model.PolicyValueNet.fast): 1 yes, 0 no, -1 on Linux GPUs")
     ap.add_argument("--max-turns", type=int, default=50)
     ap.add_argument("--action-limit", type=int, default=3000)
     ap.add_argument("--bench-every", type=int, default=20, help="updates between benchmarks against Crazy")
@@ -159,6 +169,10 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=0, help="Rust threads (0: every core)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--seed-base", type=int, default=40_000_000, help="first game seed (apart from other stages')")
+    ap.add_argument("--sync-dir", default="", help="folder shared by the machines training this network together")
+    ap.add_argument("--machines", type=int, default=1)
+    ap.add_argument("--machine", type=int, default=0, help="this machine's number, from 0")
+    ap.add_argument("--sync-every", type=int, default=4, help="updates between averaging with the other machines")
     args = ap.parse_args(argv)
 
     import polybot_core as core
@@ -169,6 +183,10 @@ def main(argv=None):
     os.makedirs(args.out, exist_ok=True)
     l = Learner(args, device, dtype)
     st = l.state
+    if args.compile == 1 or (args.compile == -1 and device.type == "cuda" and os.name == "posix"):
+        l.model.fast()
+        if args.kl_coef:
+            l.clone.fast()
     progress_path = os.path.join(args.out, "progress.json")
     progress = json.load(open(progress_path)) if os.path.exists(progress_path) else {}
     log = open(os.path.join(args.out, "metrics.jsonl"), "a")
@@ -186,6 +204,44 @@ def main(argv=None):
     def benchmark(seeds: int, seed_base: int) -> dict:
         return bench.vs_ai({"learner": Agent(None, device, model=l.model, name="learner")}, seeds=seeds,
                            seed_base=seed_base, workers=args.workers)["learner"]
+
+    together = args.machines > 1 and bool(args.sync_dir)
+    if together:
+        os.makedirs(args.sync_dir, exist_ok=True)
+        if args.machine != 0:
+            args.bench_seeds = args.final_bench_seeds = 0  # machine 0 benchmarks for everyone
+    stop_file = os.path.join(args.sync_dir, "STOP") if together else ""
+    if together and args.machine == 0 and os.path.exists(stop_file):
+        os.remove(stop_file)  # left by an earlier run on this folder
+
+    def sync(u: int) -> int:
+        """Write this machine's weights for round u // --sync-every, then average them with the newest weights of
+        the other machines (from the last three rounds); returns how many others were averaged in."""
+        r = u // args.sync_every
+        own = {k: v.detach().cpu() for k, v in l.model.state_dict().items()}
+        atomic_save(own, os.path.join(args.sync_dir, f"r{r:06d}_m{args.machine}.pt"))
+        old = os.path.join(args.sync_dir, f"r{r - 3:06d}_m{args.machine}.pt")
+        if os.path.exists(old):
+            os.remove(old)
+        names = os.listdir(args.sync_dir)
+        others = []
+        for k in range(args.machines):
+            if k == args.machine:
+                continue
+            mine = sorted(f for f in names if f.endswith(f"_m{k}.pt") and f.startswith("r"))
+            for f in reversed(mine):
+                if int(f[1:7]) < r - 2:
+                    break
+                try:
+                    others.append(torch.load(os.path.join(args.sync_dir, f), map_location="cpu", weights_only=True))
+                    break
+                except Exception:  # still being copied in: try that machine's previous round
+                    continue
+        if others:
+            avg = {k: ((v.float() + sum(o[k].float() for o in others)) / (1 + len(others))).to(v.dtype)
+                   if v.is_floating_point() else v for k, v in own.items()}
+            l.model.load_state_dict(avg)
+        return len(others)
 
     def note_best(after: int, score: float) -> bool:
         """Keep the best benchmark's weights; True when --patience says to stop."""
@@ -208,7 +264,7 @@ def main(argv=None):
         opps = opponents() if args.pool_frac > 0 else []
         base, games, tags = st["games_started"], [], []
         for i in range(args.chunk * args.concurrent):
-            r = random.Random(f"selfplay-{args.seed}-{base + i}")
+            r = random.Random(f"selfplay-{args.seed}-{args.machine}-{base + i}")
             tribes, mp = r.sample(TRIBES, 2), r.choice(MAPS)
             if opps and r.random() < args.pool_frac:
                 j, me = r.randrange(len(opps)), r.choice((1, 2))
@@ -217,7 +273,7 @@ def main(argv=None):
             else:
                 seats = ["net:0", "net:0"]
                 tags.append((0, "self"))
-            games.append((args.seed_base + base + i, tribes, mp, seats))
+            games.append((args.seed_base + 100_000_000 * args.machine + base + i, tribes, mp, seats))
         st["games_started"] = base + len(games)
         pool = core.Pool(games, slots=args.concurrent, max_turns=args.max_turns, action_limit=args.action_limit,
                          workers=args.workers, **kw)
@@ -232,6 +288,7 @@ def main(argv=None):
     stop = None
     while stop is None:
         t0 = time.time()
+        secs = {"net": 0.0, "opp": 0.0, "pool": 0.0}  # where play time goes: learner, opponents, Rust and copies
         while len(ended) < args.games_per_update:
             for g in pool.finished():
                 ended[base + g["game"]] = (g["winner"], g["how"], g["turns"], tags[g["game"]])
@@ -242,13 +299,17 @@ def main(argv=None):
             if not waiting:
                 raise RuntimeError("games are pending but no network has a position waiting")
             for net in waiting:
+                ta = time.time()
                 ids, tiles, scalars, players, tech, offsets, rows = pool.observe(net)
                 n = len(ids)
                 if n == 0:
                     continue
                 views = (tiles, scalars, players, tech) + (pool.extras(net) if steps else ())
+                tb = time.time()
+                secs["pool"] += tb - ta
                 if net == 0:
                     pick, logp, value = policy(l.model, views, offsets, rows, device, dtype, sample=True)
+                    secs["net"] += time.time() - tb
                     game = base + np.asarray(pool.games_of(ids.tolist()), np.int64)
                     seat = scalars[:, 0].astype(np.int64)
                     pos = np.arange(order, order + n, dtype=np.int64)
@@ -264,7 +325,10 @@ def main(argv=None):
                     obs.add(part)
                 else:
                     pick, _ = opps[net - 1].act(views, offsets, rows, np.arange(n))
+                    secs["opp"] += time.time() - tb
+                tc = time.time()
                 pool.act(ids.tolist(), pick.tolist())
+                secs["pool"] += time.time() - tc
         play = time.time() - t0
         play_secs += play
 
@@ -293,12 +357,15 @@ def main(argv=None):
         st["secs"] += now - t_last
         rec = {"update": u, "games": st["games"], "positions": len(m["order"]), "trained": len(at),
                "play_secs": round(play, 1), "learn_secs": round(learn, 1),
+               "net_secs": round(secs["net"], 1), "opp_secs": round(secs["opp"], 1), "pool_secs": round(secs["pool"], 1),
                "games_per_s": round(len(ended) / (now - t_last), 2), "in_flight": len(meta),
                "vs_pool_won": won, "vs_pool_lost": lost, "vs_pool_games": len(vs),
                "turn_limit": sum(v[1] == "turn limit" for v in ended.values()),
                "mean_turns": round(float(np.mean([v[2] for v in ended.values()])), 1),
                "mean_return": round(float(np.mean(ret_all)), 3)} | stats
         ended = {}
+        if together and u % args.sync_every == 0:
+            rec["synced_with"] = sync(u)
         if args.bench_every and u % args.bench_every == 0 and args.bench_seeds:
             t2 = time.time()
             rec["vs_crazy"] = benchmark(args.bench_seeds, args.bench_seed_base)
@@ -311,7 +378,9 @@ def main(argv=None):
             path = f"snap_{u:04d}.pt"
             l.save(path[:-3])
             st["snapshots"].append(path)
-        if st["games"] >= args.games:
+        if together and os.path.exists(stop_file):
+            stop = "machine 0 stopped"
+        elif st["games"] >= args.games:
             stop = f"{st['games']} games"
         elif args.hours and time.time() - t_start >= args.hours * 3600:
             stop = f"{args.hours} hours"
@@ -322,6 +391,8 @@ def main(argv=None):
         progress["latest"] = rec
         write_json(progress, progress_path)
 
+    if together and args.machine == 0:
+        open(stop_file, "w").write(f"{stop}\n")
     best = os.path.join(args.out, "ckpt_best.pt")
     if os.path.exists(best):  # finish with the best weights, not the last
         l.model.load_state_dict(torch.load(best, map_location=device, weights_only=False)["model"])

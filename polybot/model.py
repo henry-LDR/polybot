@@ -118,7 +118,16 @@ def attention_after(blocks: int, layers: int) -> list[int]:
     return sorted({round(blocks * (i + 1) / layers) - 1 for i in range(layers)})
 
 
+def bucket(b: int) -> int:
+    """The batch size a compiled trunk runs at for `b` positions: a power of two up to 256, then a multiple of 256."""
+    if b <= 256:
+        return max(64, 1 << (b - 1).bit_length())
+    return -(-b // 256) * 256
+
+
 class PolicyValueNet(nn.Module):
+    _fast = None  # the compiled trunk, after fast()
+
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
@@ -152,7 +161,25 @@ class PolicyValueNet(nn.Module):
             self.aux_future = nn.Sequential(nn.Linear(2 * c, c), nn.ReLU(), nn.Linear(c, AUX_FUTURE))
             self.aux_fog = nn.Sequential(nn.Conv2d(c, c, 1), nn.ReLU(), nn.Conv2d(c, AUX_FOG, 1))
 
+    def fast(self) -> "PolicyValueNet":
+        """Run the trunk compiled (torch.compile; needs a GPU with Triton, as on Linux) on channels-last weights, with
+        each batch padded to a size from `bucket`, so that only a few shapes are ever compiled. The weights and the
+        outputs are unchanged (batch norm is in eval mode wherever this is used, so padding cannot affect the rest)."""
+        self.to(memory_format=torch.channels_last)
+        self._fast = torch.compile(self._trunk, dynamic=False)
+        return self
+
     def trunk(self, tiles: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
+        if self._fast is None:
+            return self._trunk(tiles, globals_)
+        b = tiles.shape[0]
+        size = bucket(b)
+        if size != b:
+            tiles = torch.cat([tiles, tiles.new_zeros((size - b,) + tuple(tiles.shape[1:]))])
+            globals_ = torch.cat([globals_, globals_.new_zeros((size - b,) + tuple(globals_.shape[1:]))])
+        return self._fast(tiles.contiguous(memory_format=torch.channels_last), globals_)[:b]
+
+    def _trunk(self, tiles: torch.Tensor, globals_: torch.Tensor) -> torch.Tensor:
         x = self.stem(tiles) + self.global_in(globals_)[:, :, None, None]
         layer = {after: i for i, after in enumerate(self.attn_after)}
         for i, b in enumerate(self.blocks):

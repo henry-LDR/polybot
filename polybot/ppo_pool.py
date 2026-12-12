@@ -282,10 +282,10 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
             with torch.autocast(device.type, enabled=l.dtype is not None, dtype=l.dtype or torch.float32):
                 x, g = features(t, s, p, te, None, xg, xp, version=model.cfg.extras)
                 logits, value = model(x, g, moves, move_pos)
-                if "clone" not in ro:  # else computed here, on the same batch (polybot.selfplay)
+                if "clone" not in ro and args.kl_coef:  # else computed here, on the same batch (polybot.selfplay)
                     with torch.no_grad():
                         clone_logits, _ = l.clone(x, g, moves, move_pos)
-            if "clone" not in ro:
+            if "clone" not in ro and args.kl_coef:
                 clone_lp = segment_log_softmax(clone_logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4),
                                                move_pos, m).clamp(min=-1e4)
             logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
@@ -298,8 +298,11 @@ def update(l: Learner, ro: dict, adv, ret, args) -> dict:
             prob = logp.exp()
             finite = torch.isfinite(logp)
             ent = -seg_sum(torch.where(finite, prob * logp, torch.zeros_like(logp)), move_pos, m).mean()
-            kl = seg_sum(torch.where(finite & torch.isfinite(clone_lp), prob * (logp - clone_lp),
-                                     torch.zeros_like(logp)), move_pos, m).mean()
+            if "clone" in ro or args.kl_coef:
+                kl = seg_sum(torch.where(finite & torch.isfinite(clone_lp), prob * (logp - clone_lp),
+                                         torch.zeros_like(logp)), move_pos, m).mean()
+            else:  # no KL term: the starting network is not run at all
+                kl = torch.zeros((), device=device)
             v = F.binary_cross_entropy_with_logits(value.float(), torch.from_numpy(ret[idx]).to(device))
             loss = pg + args.value_coef * v - args.ent_coef * ent + args.kl_coef * kl
             l.opt.zero_grad(set_to_none=True)
