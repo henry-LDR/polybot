@@ -165,6 +165,10 @@ class PolicyValueNet(nn.Module):
         """Run the trunk compiled (torch.compile; needs a GPU with Triton, as on Linux) on channels-last weights, with
         each batch padded to a size from `bucket`, so that only a few shapes are ever compiled. The weights and the
         outputs are unchanged (batch norm is in eval mode wherever this is used, so padding cannot affect the rest)."""
+        import torch._dynamo.config as dynamo
+        for limit in ("recompile_limit", "cache_size_limit"):  # one compiled trunk per bucket, with and without grad
+            if hasattr(dynamo, limit):
+                setattr(dynamo, limit, max(64, getattr(dynamo, limit)))
         self.to(memory_format=torch.channels_last)
         self._fast = torch.compile(self._trunk, dynamic=False)
         return self

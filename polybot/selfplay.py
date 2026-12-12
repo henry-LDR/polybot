@@ -324,10 +324,10 @@ def main(argv=None):
     class Games:
         """One of --pools batches of games, played in turn so that the CPU steps one while the GPU works on another:
         the Rust pool, the global index of its first game, per game (learner seat or 0, opponent), the opponents, and
-        the learner's batch still on the GPU."""
+        the batches still on the GPU (one per network)."""
 
         def __init__(self):
-            self.pending = None
+            self.pending = []
             self.renew()
 
         def renew(self):
@@ -351,7 +351,7 @@ def main(argv=None):
                                   workers=args.workers, **kw)
 
     def launch(gs: Games, secs: dict):
-        """Every network waiting in `gs` moves: opponents at once, the learner's batch is sent to the GPU."""
+        """Send every waiting network's batch of `gs` to the GPU; `finish` plays the moves."""
         waiting = gs.pool.waiting()
         if not waiting:
             raise RuntimeError("games are pending but no network has a position waiting")
@@ -366,25 +366,31 @@ def main(argv=None):
             secs["pool"] += tb - ta
             if net == 0:
                 game = gs.base + np.asarray(gs.pool.games_of(ids.tolist()), np.int64)
-                gs.pending = (ids, game, views, offsets, rows,
-                              policy_launch(l.model, views, offsets, rows, device, dtype))
+                gs.pending.append((0, ids, game, views, offsets, rows,
+                                   policy_launch(l.model, views, offsets, rows, device, dtype)))
                 secs["net"] += time.time() - tb
-            else:
-                pick, _ = gs.opps[net - 1].act(views, offsets, rows, np.arange(n))
-                tc = time.time()
-                secs["opp"] += tc - tb
-                gs.pool.act(ids.tolist(), pick.tolist())
-                secs["pool"] += time.time() - tc
+            else:  # sampled at temperature 1, as Agent(temperature=1.0) would
+                gs.pending.append((net, ids, None, None, None, None,
+                                   policy_launch(gs.opps[net - 1].model, views, offsets, rows, device, dtype)))
+                secs["opp"] += time.time() - tb
 
     def finish(gs: Games, secs: dict):
-        """Collect the learner's moves for `gs` from the GPU, keep the positions, and play the moves."""
+        """Collect the moves of `gs` from the GPU, keep the learner's positions, and play the moves."""
+        todo, gs.pending = gs.pending, []
+        for net, ids, game, views, offsets, rows, handle in todo:
+            ta = time.time()
+            pick, logp, value = policy_finish(handle)
+            tb = time.time()
+            secs["net" if net == 0 else "opp"] += tb - ta
+            if net == 0:
+                keep(ids, game, views, offsets, rows, pick, logp, value)
+            tc = time.time()
+            gs.pool.act(ids.tolist(), pick.tolist())
+            secs["pool"] += time.time() - tc
+
+    def keep(ids, game, views, offsets, rows, pick, logp, value):
+        """Store the learner's positions: all of them for the advantages, a --train-frac share for training."""
         nonlocal order
-        ids, game, views, offsets, rows, handle = gs.pending
-        gs.pending = None
-        ta = time.time()
-        pick, logp, value = policy_finish(handle)
-        tb = time.time()
-        secs["net"] += tb - ta
         n = len(ids)
         tiles, scalars, players, tech = views[:4]
         pos = np.arange(order, order + n, dtype=np.int64)
@@ -397,9 +403,6 @@ def main(argv=None):
         if args.train_frac < 1:
             part = subset(part, np.flatnonzero(rng.random(n) < args.train_frac))
         obs.add(part)
-        tc = time.time()
-        gs.pool.act(ids.tolist(), pick.tolist())
-        secs["pool"] += time.time() - tc
 
     meta, obs = Store(), Store()
     rng = np.random.default_rng(args.seed * 1_000_003 + st["update"])
@@ -413,7 +416,7 @@ def main(argv=None):
         secs = {"net": 0.0, "opp": 0.0, "pool": 0.0}  # where play time goes: learner, opponents, Rust and copies
         while len(ended) < args.games_per_update:
             for gs in batches:
-                if gs.pending is not None:
+                if gs.pending:
                     finish(gs, secs)
                 for g in gs.pool.finished():
                     ended[gs.base + g["game"]] = (g["winner"], g["how"], g["turns"], gs.tags[g["game"]])
@@ -422,7 +425,7 @@ def main(argv=None):
                     continue
                 launch(gs, secs)
         for gs in batches:  # every position played so far is stored before learning
-            if gs.pending is not None:
+            if gs.pending:
                 finish(gs, secs)
         play = time.time() - t0
         play_secs += play
