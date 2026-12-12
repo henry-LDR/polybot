@@ -13,7 +13,9 @@ network, plus a snapshot every `--snapshot-every` updates, the latest `--max-opp
 of games, so that it too plays in large batches), where only the learner's seat is training data; the rest is
 self-play with both seats as training data. A `--train-frac` share of the learner's positions is kept for training
 (every position still counts for the advantages), which saves memory and time per game. Reward: 1 for a win, 0 for a
-loss, 0.5 when the game reaches `--max-turns` or the action limit. Loss as in ppo_pool: clipped PPO, BCE of the value
+loss, `--draw-reward` for each side when the game reaches `--max-turns` or the action limit (0.5 by default; with 0,
+running out the clock is a loss for both, so a side that is behind gains nothing by stalling and the side ahead has
+to finish the game, as the benchmark against Crazy asks). Loss as in ppo_pool: clipped PPO, BCE of the value
 against the lambda-return, an entropy bonus, and KL(learner || starting network) over each position's legal moves (the
 starting network's log-probs are computed in the update).
 
@@ -185,6 +187,8 @@ def main(argv=None):
     ap.add_argument("--compile", type=int, default=-1,
                     help="compile the learner's trunk (polybot.model.PolicyValueNet.fast): 1 yes, 0 no, -1 on Linux GPUs")
     ap.add_argument("--max-turns", type=int, default=50)
+    ap.add_argument("--draw-reward", type=float, default=0.5,
+                    help="each side's reward for a game stopped at --max-turns or the action limit")
     ap.add_argument("--action-limit", type=int, default=3000)
     ap.add_argument("--bench-every", type=int, default=20, help="updates between benchmarks against Crazy")
     ap.add_argument("--bench-seeds", type=int, default=100)
@@ -547,7 +551,7 @@ def main(argv=None):
         result = {}
         for gid, (winner, *_rest) in ended.items():
             for s in (1, 2):
-                result[(gid, s)] = 0.5 if winner == 0 else float(winner == s)
+                result[(gid, s)] = args.draw_reward if winner == 0 else float(winner == s)
         adv_all, ret_all = gae({"pick": m["order"], "game": m["game"], "seat": m["seat"], "order": m["order"],
                                 "value": m["value"]}, result, args.lam)
         at = np.searchsorted(m["order"], o["order"]) if o else np.zeros(0, np.int64)
