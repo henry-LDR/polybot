@@ -45,3 +45,27 @@ def test_store_takes_only_ended_games_and_keeps_the_rest():
     assert rest["pos"].tolist() == [0, 2, 11, 12]
     check_rows(rest)
     assert len(st) == 0 and st.take(np.array([1])) == {}
+
+
+def test_lead_averages_only_fresh_machines_and_counts_every_machines_games(tmp_path):
+    import json, os, time
+    import torch
+    from polybot.sp_lead import average, newest
+
+    def w(x):
+        return {"a": torch.full((2,), float(x)), "n": torch.tensor(7)}
+
+    torch.save(w(1), tmp_path / "m1_u000004.pt")
+    torch.save(w(3), tmp_path / "m1_u000008.pt")  # machine 1's newest
+    torch.save(w(5), tmp_path / "m2_u000012.pt")
+    torch.save(w(100), tmp_path / "m3_u000004.pt")  # machine 3 went quiet an hour ago
+    old = time.time() - 3600
+    os.utime(tmp_path / "m3_u000004.pt", (old, old))
+    (tmp_path / "m2_u000016.pt.tmp").write_bytes(b"half written")
+    for k, games in ((1, 1000), (2, 1500), (3, 700)):
+        (tmp_path / f"m{k}.json").write_text(json.dumps({"games": games, "update": 1, "time": time.time()}))
+    weights, reports = newest(str(tmp_path), stale_min=30)
+    assert sorted(float(x["a"][0]) for x in weights) == [3.0, 5.0]
+    assert sum(r["games"] for r in reports.values()) == 3200
+    avg = average(w(0), weights)
+    assert avg["a"].tolist() == [4.0, 4.0] and int(avg["n"]) == 7

@@ -32,8 +32,8 @@ GLOBAL_DIM = 3 + TRIBES + TRIBES + 1 + 3 + TECHS
 
 def _one_hot(v: torch.Tensor, n: int) -> torch.Tensor:
     """[B, H*W] ints -> [B, n, H*W]; -1 gives all zeros, values >= n the last slot."""
-    idx = (v.long() + 1).clamp(0, n)
-    return F.one_hot(idx, n + 1)[..., 1:].permute(0, 2, 1)
+    idx = (v.long() + 1).clamp(0, n)  # compared, not F.one_hot, which checks the range and so waits on the GPU
+    return idx[:, None, :] == torch.arange(1, n + 1, device=v.device)[None, :, None]
 
 
 def _bits(v: torch.Tensor, n: int) -> torch.Tensor:

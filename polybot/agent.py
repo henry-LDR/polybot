@@ -27,6 +27,14 @@ def load_model(path: str, device) -> tuple[PolicyValueNet, dict]:
     return model, ck
 
 
+def to_device(a: np.ndarray, device) -> torch.Tensor:
+    """`a` on `device`; to a GPU through pinned memory, so that the copy waits for nothing already queued there."""
+    t = torch.from_numpy(np.ascontiguousarray(a))
+    if device.type == "cuda":
+        t = t.pin_memory()
+    return t.to(device, non_blocking=True)
+
+
 def raw_batch(views, offsets, rows, slots: np.ndarray, device):
     """The raw view tensors and the flat move list of `slots`, on `device` (`views` may carry the step-1 inputs as two
     more arrays; see `raw_extras`)."""
@@ -38,11 +46,10 @@ def raw_batch(views, offsets, rows, slots: np.ndarray, device):
     every = len(slots) == len(tiles) and (len(slots) == 0 or (slots[0] == 0 and slots[-1] == len(slots) - 1))
 
     def t(a, dt=None):
-        a = torch.from_numpy(np.ascontiguousarray(a if dt is None else a.astype(dt, copy=False)))
-        return a.to(device, non_blocking=True)
+        return to_device(a if dt is None else a.astype(dt, copy=False), device)
 
-    move_pos = torch.repeat_interleave(torch.arange(len(slots), device=device),
-                                       torch.from_numpy(counts.astype(np.int64)).to(device))
+    move_pos = torch.repeat_interleave(torch.arange(len(slots), device=device),  # output_size: no wait on the GPU
+                                       t(counts, np.int64), output_size=total)
     if every:  # every position in order (a pool's batch): no gathering copies
         moves = t(rows[offsets[0]:offsets[0] + total]).long()
         return (t(tiles), t(scalars), t(players, np.int32), t(tech), moves, move_pos, counts, flat_start)
@@ -57,10 +64,8 @@ def raw_extras(views, slots: np.ndarray, device):
         return None, None
     xg, xp = views[4], views[5]
     if len(slots) == len(xg) and (len(slots) == 0 or (slots[0] == 0 and slots[-1] == len(slots) - 1)):
-        return (torch.from_numpy(np.ascontiguousarray(xg)).to(device, non_blocking=True),
-                torch.from_numpy(np.ascontiguousarray(xp)).to(device, non_blocking=True))
-    return (torch.from_numpy(np.ascontiguousarray(xg[slots])).to(device, non_blocking=True),
-            torch.from_numpy(np.ascontiguousarray(xp[slots])).to(device, non_blocking=True))
+        return to_device(xg, device), to_device(xp, device)
+    return to_device(xg[slots], device), to_device(xp[slots], device)
 
 
 class Agent:

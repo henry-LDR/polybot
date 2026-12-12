@@ -56,9 +56,20 @@ def encode_effects(moves: torch.Tensor) -> torch.Tensor:
     if moves.shape[1] < MOVE_FIELDS + EFFECTS:
         raise ValueError("this network needs each move's effects: make the stream or pool with effects (step 3)")
     fx = moves[:, MOVE_FIELDS:MOVE_FIELDS + EFFECTS].float()
-    return (fx / torch.tensor(EFFECT_SCALE, device=moves.device)).clamp(-4.0, 4.0)
+    return (fx / _const("effect", EFFECT_SCALE, moves.device)).clamp(-4.0, 4.0)
 
 # label scales: the guessing outputs predict label / scale
+_CONSTS: dict = {}
+
+
+def _const(name: str, values, device) -> torch.Tensor:
+    """A constant tensor, made once per device (making one from a list each call copies it to the GPU and waits)."""
+    key = (name, str(device))
+    if key not in _CONSTS:
+        _CONSTS[key] = torch.tensor(values, device=device)
+    return _CONSTS[key]
+
+
 OPP_SCALE = torch.tensor([20.0, 10.0, 30.0, 15.0, 60.0, 30.0, 5000.0])
 FUTURE_SCALE = torch.tensor([2000.0, 10.0, 30.0])
 FOG_HEADS = (5, 7, 10)  # city kind (none, village, enemy city, enemy capital, other), terrain, resource
@@ -83,13 +94,13 @@ def encode_extra(xg: torch.Tensor, xp: torch.Tensor, dtype=torch.float32, versio
              hidden / 2000.0, d_hidden]
     if version >= 2:
         s2 = xg[:, STEP1_GLOBALS:STEP1_GLOBALS + STEP2_GLOBALS].float().clamp(min=0)
-        feats.append(s2 / torch.tensor(STEP2_GLOBAL_SCALE, device=xg.device))
+        feats.append(s2 / _const("step2_global", STEP2_GLOBAL_SCALE, xg.device))
         p2 = p[:, STEP1_PLANES:STEP1_PLANES + STEP2_PLANES].clamp(min=0)
-        p2 = p2 / torch.tensor(STEP2_PLANE_SCALE, device=xp.device)[None, :, None]
+        p2 = p2 / _const("step2_plane", STEP2_PLANE_SCALE, xp.device)[None, :, None]
         tiles = torch.cat([tiles, p2.view(b, STEP2_PLANES, side, side)], dim=1)
     if version >= 3:
         s = STEP1_PLANES + STEP2_PLANES
-        p3 = p[:, s:s + STEP3_PLANES].clamp(min=0) / torch.tensor(STEP3_PLANE_SCALE, device=xp.device)[None, :, None]
+        p3 = p[:, s:s + STEP3_PLANES].clamp(min=0) / _const("step3_plane", STEP3_PLANE_SCALE, xp.device)[None, :, None]
         tiles = torch.cat([tiles, p3.view(b, STEP3_PLANES, side, side)], dim=1)
     return tiles.to(dtype), torch.cat([f.to(dtype) for f in feats], dim=1)
 

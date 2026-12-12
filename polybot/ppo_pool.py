@@ -51,6 +51,33 @@ def seg_sum(x, pos, n):
 def policy(model, views, offsets, rows, device, dtype, sample: bool):
     """For every position of `views`: (pick, log-prob of the pick, value) when `sample`, else the log-probs of every
     row (flat, in `rows` order)."""
+    if sample:
+        return policy_finish(policy_launch(model, views, offsets, rows, device, dtype))
+    return _logp(model, views, offsets, rows, device, dtype)[0].cpu().numpy().astype(np.float32)
+
+
+def policy_finish(handle) -> tuple:
+    """(pick, log-prob of the pick, value) as arrays, from `policy_launch` (waits for the GPU)."""
+    first, flat_start, logp, value = handle
+    return (first.cpu().numpy() - flat_start).astype(np.int64), logp.cpu().numpy(), value.cpu().numpy()
+
+
+@torch.no_grad()
+def policy_launch(model, views, offsets, rows, device, dtype):
+    """Sample a move for every position of `views` without waiting for the GPU; `policy_finish` collects them."""
+    logp, value, move_pos, flat_start, n = _logp(model, views, offsets, rows, device, dtype)
+    score = logp - torch.log(-torch.log(torch.rand_like(logp).clamp(1e-9, 1 - 1e-9)))
+    best = torch.full((n,), float("-inf"), device=device).scatter_reduce(0, move_pos, score, reduce="amax",
+                                                                          include_self=True)
+    ar = torch.arange(len(score), device=device)
+    cand = torch.where(score >= best[move_pos], ar, len(score))  # no boolean indexing: nothing waits on the GPU
+    first = torch.full((n,), len(score), device=device, dtype=torch.long).scatter_reduce(
+        0, move_pos, cand, reduce="amin", include_self=True)
+    return first, flat_start, logp[first], torch.sigmoid(value.float())
+
+
+def _logp(model, views, offsets, rows, device, dtype):
+    """Log-probs of every move row (Resign excluded) and the value logits, on the GPU."""
     n = len(views[0])
     idx = np.arange(n)
     tiles, scalars, players, tech, moves, move_pos, counts, flat_start = raw_batch(views, offsets, rows, idx, device)
@@ -59,18 +86,7 @@ def policy(model, views, offsets, rows, device, dtype, sample: bool):
         x, g = features(tiles, scalars, players, tech, None, xg, xp, version=model.cfg.extras)
         logits, value = model(x, g, moves, move_pos)
     logits = logits.float().masked_fill(moves[:, 0] == RESIGN, -1e4)
-    logp = segment_log_softmax(logits, move_pos, n)
-    if not sample:
-        return logp.cpu().numpy().astype(np.float32)
-    score = logp - torch.log(-torch.log(torch.rand_like(logp).clamp(1e-9, 1 - 1e-9)))
-    best = torch.full((n,), float("-inf"), device=device).scatter_reduce(0, move_pos, score, reduce="amax",
-                                                                          include_self=True)
-    ar = torch.arange(len(score), device=device)
-    hit = score >= best[move_pos]
-    first = torch.full((n,), len(score), device=device, dtype=torch.long).scatter_reduce(
-        0, move_pos[hit], ar[hit], reduce="amin", include_self=True)
-    return (first.cpu().numpy() - flat_start).astype(np.int64), logp[first].cpu().numpy(), \
-        torch.sigmoid(value.float()).cpu().numpy()
+    return segment_log_softmax(logits, move_pos, n), value, move_pos, flat_start, n
 
 
 class Chunks:
