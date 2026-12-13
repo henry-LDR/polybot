@@ -16,7 +16,12 @@ data. The rest is self-play with both seats as training data. A `--train-frac` s
 (every position still counts for the advantages), which saves memory and time per game. Reward: 1 for a win, 0 for a
 loss, `--draw-reward` for each side when the game reaches `--max-turns` or the action limit (0.5 by default; with 0,
 running out the clock is a loss for both, so a side that is behind gains nothing by stalling and the side ahead has
-to finish the game, as the benchmark against Crazy asks). Loss as in ppo_pool: clipped PPO (decoupled, with
+to finish the game, as the benchmark against Crazy asks). With `--adv-by-opponent` (the default), each update's
+advantages are centred per kind of opponent (built-in AI, frozen network, self): the value head cannot tell early on
+which it faces, so it guesses between them, and every move against the opponent it beats most often (Crazy) would
+otherwise look good and every self-play move bad, whatever the move; the opponent is fixed before any move, so this
+is an unbiased baseline. The means before centring go to metrics.jsonl as adv_ai, adv_pool, adv_self. Loss as in
+ppo_pool: clipped PPO (decoupled, with
 `--is-trunc`: the ratio against the policy as the update starts, as a game spans many updates and its first moves
 were played by a policy many updates old; dual-clip, `--dual-clip`), BCE of the value
 against the lambda-return, an entropy bonus, and KL(learner || starting network) over each position's legal moves (the
@@ -91,6 +96,28 @@ def join(parts: list[dict]) -> dict:
         counts = np.concatenate([np.diff(p["offsets"]) for p in parts])
         out["offsets"] = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     return out
+
+
+def opponent_kind(tag: tuple) -> str:
+    """"ai", "pool" or "self", from a game's tag (learner seat or 0, opponent name)."""
+    return "ai" if str(tag[1]).startswith("ai:") else "self" if tag[0] == 0 else "pool"
+
+
+def center_by_opponent(adv: np.ndarray, games: np.ndarray, tags: dict, apply: bool = True) -> dict[str, float]:
+    """Each kind of opponent's mean advantage over the positions of `games` (their games' numbers; `tags`: game ->
+    tag), subtracted from `adv` in place when `apply`."""
+    if len(games) == 0:
+        return {}
+    gids = np.array(sorted(tags), np.int64)
+    kind = np.array([opponent_kind(tags[g]) for g in gids])[np.searchsorted(gids, games)]
+    means = {}
+    for k in ("ai", "pool", "self"):
+        sel = kind == k
+        if sel.any():
+            means[k] = float(adv[sel].mean())
+            if apply:
+                adv[sel] -= means[k]
+    return means
 
 
 class Store:
@@ -185,6 +212,8 @@ def main(argv=None):
     ap.add_argument("--ai-frac", type=float, default=0.0, help="share of games against a built-in AI")
     ap.add_argument("--ai-levels", default="crazy",
                     help="the built-in AIs for --ai-frac, comma-separated (easy, normal, hard, crazy), one per game")
+    ap.add_argument("--adv-by-opponent", type=int, default=1,
+                    help="1: centre each update's advantages per kind of opponent (built-in AI, frozen network, self)")
     ap.add_argument("--pool-frac", type=float, default=0.5,
                     help="share of the games not against a built-in AI that are against a frozen opponent")
     ap.add_argument("--snapshot-every", type=int, default=50, help="updates between snapshots added as opponents")
@@ -569,6 +598,7 @@ def main(argv=None):
                "turn_limit": sum(v[1] == "turn limit" for v in ended.values()),
                "mean_turns": round(float(np.mean([v[2] for v in ended.values()])), 1),
                "mean_return": round(float(np.mean(ret_all)), 3)} | out["stats"]
+        rec |= {f"adv_{k}": round(v, 4) for k, v in rnd.get("adv_mean", {}).items()}
         if overlap:
             rec["wait_secs"] = round(out.get("wait", 0.0), 1)  # play done, still waiting for the learning
         if together and u % args.sync_every == 0:
@@ -636,8 +666,10 @@ def main(argv=None):
                 result[(gid, s)] = args.draw_reward if winner == 0 else float(winner == s)
         adv_all, ret_all = gae({"pick": m["order"], "game": m["game"], "seat": m["seat"], "order": m["order"],
                                 "value": m["value"]}, result, args.lam)
+        adv_mean = center_by_opponent(adv_all, m["game"], {g: v[3] for g, v in ended.items()},
+                                      apply=bool(args.adv_by_opponent))
         at = np.searchsorted(m["order"], o["order"]) if o else np.zeros(0, np.int64)
-        rnd = {"ended": ended, "m": m, "at": at, "ret_all": ret_all, "play": play, "secs": secs}
+        rnd = {"ended": ended, "m": m, "at": at, "ret_all": ret_all, "play": play, "secs": secs, "adv_mean": adv_mean}
         ended = {}
         if not overlap:
             stop = updated(rnd, Learning(o, adv_all[at], ret_all[at], rnd).finish())
