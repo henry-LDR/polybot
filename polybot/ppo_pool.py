@@ -55,10 +55,24 @@ def policy(model, views, offsets, rows, device, dtype, sample: bool):
     return _logp(model, views, offsets, rows, device, dtype)[0].cpu().numpy().astype(np.float32)
 
 
+class BadPolicy(RuntimeError):
+    """A network gave NaN (or infinite) scores or values for some positions, or a position had no move."""
+
+    def __init__(self, bad: np.ndarray, n: int):
+        self.bad = bad
+        super().__init__(f"{int(bad.sum())} of {n} positions without a finite move score or value")
+
+
 def policy_finish(handle) -> tuple:
-    """(pick, log-prob of the pick, value) as arrays, from `policy_launch` (waits for the GPU)."""
-    first, flat_start, logp, value = handle
-    return (first.cpu().numpy() - flat_start).astype(np.int64), logp.cpu().numpy(), value.cpu().numpy()
+    """(pick, log-prob of the pick, value) as arrays, from `policy_launch` (waits for the GPU). Raises `BadPolicy`
+    when a position has no move whose score is a number, or its value is not one: a network gone NaN would otherwise
+    play an arbitrary move or poison the advantages."""
+    first, flat_start, logp, value, total = handle
+    first, logp, value = first.cpu().numpy(), logp.cpu().numpy(), value.cpu().numpy()
+    bad = (first >= total) | ~np.isfinite(logp) | ~np.isfinite(value)
+    if bad.any():
+        raise BadPolicy(bad, len(bad))
+    return (first - flat_start).astype(np.int64), logp, value
 
 
 @torch.no_grad()
@@ -72,7 +86,11 @@ def policy_launch(model, views, offsets, rows, device, dtype):
     cand = torch.where(score >= best[move_pos], ar, len(score))  # no boolean indexing: nothing waits on the GPU
     first = torch.full((n,), len(score), device=device, dtype=torch.long).scatter_reduce(
         0, move_pos, cand, reduce="amin", include_self=True)
-    return first, flat_start, logp[first], torch.sigmoid(value.float())
+    # A position whose scores are all NaN (or that has no move) has no candidate: its `first` stays len(score).
+    # Indexing logp with it would be a device-side assert, which takes the whole process down with no trace of the
+    # cause; it reads a NaN put there instead, and policy_finish reports the position.
+    picked = torch.cat([logp, logp.new_full((1,), float("nan"))])[first]
+    return first, flat_start, picked, torch.sigmoid(value.float()), len(score)
 
 
 def _logp(model, views, offsets, rows, device, dtype):
@@ -305,14 +323,19 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
     with one epoch leaves the clip nothing to hold. Plain PPO against a policy many updates old lets a stale position's
     ratio grow without bound where its advantage is negative, and the 1M-game run blew up that way (approx_kl from
     0.01 to 17 in 15 updates). With `args.dual_clip` > 1, a negative advantage's objective is also held at
-    dual_clip x the advantage (dual-clip PPO). approx_kl stays the gap between the playing and the current policy."""
+    dual_clip x the advantage (dual-clip PPO). approx_kl stays the gap between the playing and the current policy.
+
+    A minibatch whose loss or gradient is not finite is stepped with a zero gradient, so it cannot turn the weights
+    into NaN (in bfloat16 there is no GradScaler to skip it, and one such step made a self-play run's network NaN and
+    crashed it); `skipped` counts those steps, and the other statistics leave them out. The check runs on the GPU,
+    without waiting for it."""
     model, device = l.model, l.device
     model.eval()
     n = len(ro["pick"])
     views = (ro["tiles"], ro["scalars"], ro["players"], ro["tech"])
     if "xg" in ro:
         views += (ro["xg"], ro["xp"])
-    stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl_clone": 0.0, "clipfrac": 0.0, "approx_kl": 0.0, "n": 0}
+    stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl_clone": 0.0, "clipfrac": 0.0, "approx_kl": 0.0, "n": 0, "skipped": 0}
     trunc = float(getattr(args, "is_trunc", 0.0) or 0.0)
     dual = float(getattr(args, "dual_clip", 0.0) or 0.0)
     prox_net = getattr(l, "prox", None) if trunc > 0 else None
@@ -385,20 +408,28 @@ def update_steps(l: Learner, ro: dict, adv, ret, args):
             l.opt.zero_grad(set_to_none=True)
             l.scaler.scale(loss).backward()
             l.scaler.unscale_(l.opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            ok = torch.isfinite(norm) & torch.isfinite(loss.detach())
+            for prm in model.parameters():  # a NaN or inf step becomes a zero-gradient one (no wait on the GPU)
+                if prm.grad is not None:
+                    prm.grad.masked_fill_(~ok, 0.0)
             l.scaler.step(l.opt)
             l.scaler.update()
             with torch.no_grad():
-                stats["pg"] += pg.detach(); stats["v"] += v.detach(); stats["ent"] += ent.detach()
-                stats["kl_clone"] += kl.detach()
-                stats["clipfrac"] += ((ratio - 1).abs() > args.clip).float().mean()
-                stats["approx_kl"] += (old - new).mean()
+                def add(key, x):
+                    stats[key] += torch.where(ok, x.detach().float(), torch.zeros((), device=device))
+
+                add("pg", pg); add("v", v); add("ent", ent); add("kl_clone", kl)
+                add("clipfrac", ((ratio - 1).abs() > args.clip).float().mean())
+                add("approx_kl", (old - new).mean())
                 if trunc > 0:
-                    stats["is_w"] += w.mean()
-                stats["n"] += 1
+                    add("is_w", w.mean())
+                stats["n"] += ok.float()
+                stats["skipped"] += (~ok).float()
             yield
-    k = max(stats.pop("n"), 1)
-    return {key: round(float(val) / k, 4) for key, val in stats.items()}
+    skipped = int(float(stats.pop("skipped")))
+    k = max(float(stats.pop("n")), 1.0)
+    return {key: round(float(val) / k, 4) for key, val in stats.items()} | {"skipped": skipped}
 
 
 def main(argv=None):

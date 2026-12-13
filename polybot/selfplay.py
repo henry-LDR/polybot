@@ -62,7 +62,8 @@ import torch
 from polybot import bench
 from polybot.agent import Agent, amp_dtype, load_model
 from polybot.imitate import atomic_save, write_json
-from polybot.ppo_pool import MAPS, TRIBES, cpu_steps, gae, policy_finish, policy_launch, update_steps
+from polybot.ppo_pool import (MAPS, TRIBES, BadPolicy, _logp, cpu_steps, gae, policy_finish, policy_launch,
+                              update_steps)
 
 RAGGED = ("offsets", "rows")
 
@@ -158,6 +159,9 @@ class Learner:
         self.model.eval()
 
     def save(self, which: str):
+        weights = [v for v in self.model.state_dict().values() if torch.is_floating_point(v)]
+        if not bool(torch.stack([torch.isfinite(v).all() for v in weights]).all()):  # one wait on the GPU
+            raise RuntimeError(f"not saving {which}: the network has NaN or infinite weights (it resumes from the last)")
         atomic_save({"model": self.model.state_dict(), "opt": self.opt.state_dict(), "scaler": self.scaler.state_dict(),
                      "state": self.state, "config": self.config, "args": self.ck_args},
                     os.path.join(self.dir, f"{which}.pt"))
@@ -443,7 +447,7 @@ def main(argv=None):
                                    policy_launch(l.model, views, offsets, rows, device, dtype)))
                 secs["net"] += time.time() - tb
             else:  # sampled at temperature 1, as Agent(temperature=1.0) would
-                gs.pending.append((net, ids, None, None, None, None,
+                gs.pending.append((net, ids, None, views, offsets, rows,
                                    policy_launch(gs.opps[net - 1].model, views, offsets, rows, device, dtype)))
                 secs["opp"] += time.time() - tb
 
@@ -452,7 +456,11 @@ def main(argv=None):
         todo, gs.pending = gs.pending, []
         for net, ids, game, views, offsets, rows, handle in todo:
             ta = time.time()
-            pick, logp, value = policy_finish(handle)
+            try:
+                pick, logp, value = policy_finish(handle)
+            except BadPolicy as e:
+                report_bad(gs, net, views, offsets, rows, e)
+                raise
             tb = time.time()
             secs["net" if net == 0 else "opp"] += tb - ta
             if net == 0:
@@ -460,6 +468,27 @@ def main(argv=None):
             tc = time.time()
             gs.pool.act(ids.tolist(), pick.tolist())
             secs["pool"] += time.time() - tc
+
+    def report_bad(gs: Games, net: int, views, offsets, rows, e: BadPolicy):
+        """Before the run stops (the watchdog resumes it from ckpt_last): which network gave NaN, whether its weights
+        are numbers, whether the same batch is fine uncompiled, and the batch itself (bad_batch_uNNNN.pt)."""
+        model = l.model if net == 0 else gs.opps[net - 1].model
+        params = {k: v for k, v in model.state_dict().items() if torch.is_floating_point(v)}
+        nan_params = [k for k, v in params.items() if not bool(torch.isfinite(v).all())]
+        counts = np.diff(offsets)
+        info = {"update": st["update"], "net": "learner" if net == 0 else gs.opps[net - 1].name,
+                "positions": len(e.bad), "bad": int(e.bad.sum()), "bad_without_moves": int((e.bad & (counts == 0)).sum()),
+                "nan_params": nan_params[:10], "n_nan_params": len(nan_params)}
+        if not nan_params and getattr(model, "_fast_raw", None) is not None:
+            fast, model._fast_raw = model._fast_raw, None
+            try:
+                lp = _logp(model, views, offsets, rows, device, dtype)[0]
+                info["eager_finite"] = bool(torch.isfinite(lp).all())
+            finally:
+                model._fast_raw = fast
+        print(json.dumps({"bad_policy": info}), flush=True)
+        torch.save({"info": info, "views": views, "offsets": offsets, "rows": rows, "bad": e.bad},
+                   os.path.join(args.out, f"bad_batch_u{st['update']:04d}.pt"))
 
     def keep(ids, game, views, offsets, rows, pick, logp, value):
         """Store the learner's positions: all of them for the advantages, a --train-frac share for training."""
