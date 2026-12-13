@@ -1058,3 +1058,68 @@ policy many updates old.
 **Next:** against Crazy, self-play against itself has levelled off at about 0.87–0.89. More of the same is unlikely
 to pay. Better bets are mixing in games against the built-in AIs and more varied opponents, or a stronger value head
 so that search inside the turn (item 28) helps instead of hurting.
+
+### 7.7 Self-play with Crazy mixed in (12–13 December)
+
+**What ran:** the same as 7.6, from 7.6's final weights (update 200, 0.895 there), with half the games against Crazy
+(`--ai-frac 0.5 --ai-levels crazy`; Crazy's moves are made in Rust, in a random seat).
+- Of the other games, half were against frozen networks and half were self-play.
+- One Colab L4, 2,048 games at a time, an update every 512 finished games, learning rate 5e-5, `--draw-reward 0`.
+- The same benchmark: 200 games against Crazy every 20 updates, seeds from 960000. It stops after 8 benchmarks in a
+  row without a new best, but not before 50k games.
+
+**Result:** it stopped at update 160, after 82,064 games and 4.5 hours (23:55 to 04:24 UTC), with no new best. Its
+final weights are the start's.
+
+| Update | Games | vs Crazy | Note |
+|---|---|---|---|
+| 0 | 0 | **0.89** | start; the best |
+| 20 / 40 / 60 | 10k–31k | 0.865 / 0.7975 / 0.8275 | crashed just after update 60 (below) |
+| 80 | 41,023 | 0.75 | back to the start's weights at update 89 |
+| 100 / 120 / 140 / 160 | 51k–82k | 0.8375 / 0.8525 / 0.8075 / 0.775 | 8 without a new best |
+
+- The 8 benchmarks after the start averaged 0.81, against 0.89 at the start. It got worse, not better.
+- The final benchmark of the final weights (the start's) on the arena's seeds scored 0.86 (172–28). The same weights
+  scored 0.8675 and 0.89 there in 7.6, so one session's score moves by about ±0.02.
+- Against its frozen past selves it stayed about even: 1,121–1,052 over updates 101–122, and it lost more than it
+  won late in the run (24–68 at update 132). In 7.6 it reached about 150–70.
+- approx_kl stayed at 0.3–1.7 for most of the run, against 0.05–0.3 in 7.6.
+- Late in the run 20–24% of each update's games reached the turn limit (97–122 of 512), against 7–15% early.
+- Speed: 5–7 games per second, a little faster than 7.6, because Crazy's moves take load off the GPU.
+
+**Comparison with 7.6:**
+
+| | 7.6: self-play only | 7.7: half against Crazy |
+|---|---|---|
+| Start against Crazy | 0.8575 | 0.89 |
+| Best against Crazy | 0.895 (update 200) | 0.89 (the start) |
+| Mean of the later benchmarks | 0.86 (leaving out the blowup) | 0.81 |
+| Against its frozen past selves | climbed to about 150–70 | about even, then losing |
+| approx_kl | 0.05–0.3 | 0.3–1.7 |
+
+**What went wrong, and the fixes:**
+
+*A NaN network crashed the run.* Just after update 60 the scores of a whole batch came out NaN. Picking a move then
+indexed past the end of the move list, a device-side assert that takes the whole process down. Training runs in
+bfloat16, where no GradScaler skips a bad step, so one NaN gradient is enough to make every weight NaN.
+- The watchdog resumed from update 60's checkpoint, which was fine.
+- Fix (20657fb): a minibatch whose loss or gradient norm is not finite is stepped with a zero gradient (`skipped`
+  in metrics.jsonl counts them; it stayed 0 for the rest of the run). Play reports NaN scores as `BadPolicy` and saves
+  the batch, instead of the assert. `ckpt_last` is never saved with NaN weights.
+
+*Drift.* The policy moved a lot per update and mostly not for the better. At update 80 (0.75), the run went back to
+the start's weights. The drifted checkpoint is kept as `ckpt_blownup_u089.pt`.
+- First guess: the value head cannot tell Crazy from itself early in a game, so every move against Crazy, which it
+  mostly beats, would look good. Since ce39643, `--adv-by-opponent` (the default) centres the advantages per kind of
+  opponent and logs the means.
+- The means were tiny (about +0.003 against Crazy and −0.007 in self-play), and the drift came back after the
+  restart. So that was not the cause, though the centring does no harm.
+- Most likely cause: each update's signal is mostly noise. Each side makes about 600 moves a game and gets one
+  result at the end. Each optimiser step sees 1,024 of those moves (minibatch), and with Adam every step moves the
+  weights about as far whether its gradient is signal or noise. From a good start, a mostly random walk goes downhill.
+
+**Files:** `MyDrive/polybot/runs/selfplay2/` on Drive: `ckpt_final.pt` (the start's weights), `ckpt_blownup_u089.pt`,
+`snap_0050.pt`, `snap_0100.pt`, `snap_0150.pt` and `metrics.jsonl`.
+
+**Next:** fewer, cleaner steps: a larger minibatch, so each step averages more moves, and more games per update.
+Then a denser reward (credit for changes in the in-game score), or search during self-play.
